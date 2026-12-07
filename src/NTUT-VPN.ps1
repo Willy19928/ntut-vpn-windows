@@ -10,23 +10,51 @@ https://gitlab.com/openconnect/openconnect/-/jobs/artifacts/v9.21/raw/openconnec
 Original installer SHA-256: 6EE9E8EB9BC59EF70BB0717DF7F99703F8A2CCD11D8E45D58A61F9A2E6EF7D00
 The embedded ZIP is packaging, not encryption. No password is embedded or saved.
 Optional: -ExportSource <new ZIP path> exports the local supervisor/callback source.
-Normal exit removes this invocation's private runtime files. Forced window closure
-can leave runtime files. TLS verification stays enabled; there is no kill switch.
+Normal exit removes this invocation's private runtime files in
+%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>. Forced window closure can leave them; the
+next start removes such leftovers once they are unused and older than 10 minutes. TLS verification stays enabled; there is no kill switch.
+Default tunnel is HTTPS/TLS (--no-dtls); -UseEsp restores ESP/UDP.
+A redacted diagnostic log is kept in %LOCALAPPDATA%\NTUT-VPN\logs; -NoLog disables it.
 #>
 [CmdletBinding()]
 param(
     [switch]$SelfTest,
     [string]$ExportSource = '',
-    [string]$VpnUser = ''
+    [string]$VpnUser = '',
+    [switch]$UseEsp,
+    [switch]$NoLog
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $hadFailure = $false
 $failureMessage = ''
+$consoleMode = -1
+function Restore-ConsoleMode {
+    if ($script:consoleMode -ge 0 -and ('NtutVpn.ConsoleGuard' -as [type])) {
+        [NtutVpn.ConsoleGuard]::RestoreMode($script:consoleMode)
+        $script:consoleMode = -1
+    }
+}
+# Keys typed during a long session stay queued in the console; drop them so an
+# old Enter cannot dismiss the error before it is read.
+function Clear-ConsoleInput {
+    try { if ('NtutVpn.ConsoleGuard' -as [type]) { $null = [NtutVpn.ConsoleGuard]::FlushInput() } } catch { }
+    try { while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) } } catch { }
+}
 function Stop-WithVisibleError([string]$Message) {
+    Restore-ConsoleMode
     Write-Host ('[錯誤] ' + $Message) -ForegroundColor Red
-    if (!$SelfTest -and ![Console]::IsInputRedirected) {
-        try { $null = Read-Host '請先查看或複製上方錯誤，按 Enter 才關閉視窗' } catch { }
+    if ('NtutVpn.DiagnosticLog' -as [type]) { [NtutVpn.DiagnosticLog]::Write('[STOP] ' + $Message) }
+    if ($SelfTest -or [Console]::IsInputRedirected) { return }
+    Clear-ConsoleInput
+    Start-Sleep -Milliseconds 150
+    Clear-ConsoleInput
+    Write-Host '請先查看或複製上方錯誤，再按 Enter 或 Q 關閉視窗。'
+    try {
+        do { $key = [Console]::ReadKey($true) } until ($key.Key -eq [ConsoleKey]::Enter -or $key.Key -eq [ConsoleKey]::Q)
+    } catch {
+        Write-Host ('無法讀取鍵盤（' + $_.Exception.Message + '），視窗將在 60 秒後關閉。')
+        Start-Sleep -Seconds 60
     }
 }
 trap {
@@ -37,6 +65,8 @@ trap {
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $payloadHash = '__RUNTIME_SHA256__'
 $runtimeDir = $null
+$appDir = $null
+$runtimeLock = $null
 $password = $null
 $sessionLock = $null
 $runtimeNames = New-Object 'System.Collections.Generic.List[string]'
@@ -54,6 +84,8 @@ finally { $identity.Dispose() }
 if (!$SelfTest -and !$isAdmin) {
     $hostExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -VpnUser "' + $VpnUser + '"'
+    if ($UseEsp) { $arguments += ' -UseEsp' }
+    if ($NoLog) { $arguments += ' -NoLog' }
     try { $null = Start-Process -FilePath $hostExe -ArgumentList $arguments -Verb RunAs }
     catch { Write-Error '未取得系統管理員授權，未建立 VPN。' }
     return
@@ -70,18 +102,25 @@ try {
     finally { $sha.Dispose() }
     if ($actualHash -ne $payloadHash) { throw '內嵌套件完整性檢查失敗。' }
 
-    $runtimeDir = Join-Path ([IO.Path]::GetTempPath()) ('NTUT-VPN-' + [Guid]::NewGuid().ToString('N'))
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
-    if ($VpnUser -and $VpnUser -notmatch '^[A-Za-z0-9_.@-]+$') { throw 'Invalid VPN username.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
         foreach ($sid in @($identity.User, [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
             $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
             $acl.AddAccessRule($rule)
         }
     } finally { $identity.Dispose() }
+    # Not %TEMP%: automatic temp cleanup can delete the scripts of a session that runs for days.
+    if (!$env:LOCALAPPDATA) { throw '找不到 %LOCALAPPDATA%，無法建立執行資料夾。' }
+    $appDir = Join-Path $env:LOCALAPPDATA 'NTUT-VPN'
+    $appInfo = [IO.Directory]::CreateDirectory($appDir, $acl)
+    try { $appInfo.SetAccessControl($acl) } catch { Write-Warning ('無法設定資料夾權限：' + $appDir) }
+    $runtimeDir = Join-Path $appDir ('runtime-' + [Guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($runtimeDir, $acl)
+    # Held open while running, so another start never removes this folder as a leftover.
+    $runtimeLock = New-Object IO.FileStream((Join-Path $runtimeDir 'runtime.lock'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $runtimeNames.Add('runtime.lock')
     Add-Type -AssemblyName System.IO.Compression
     $memory = New-Object IO.MemoryStream(,$bytes)
     $zip = New-Object IO.Compression.ZipArchive($memory, [IO.Compression.ZipArchiveMode]::Read)
@@ -132,6 +171,14 @@ __SUPERVISOR_CS__
     if (!('NtutVpn.Supervisor' -as [type])) { Add-Type -TypeDefinition @'
 __SUPERVISOR_CS__
 '@ }
+    if (![Console]::IsInputRedirected) { $consoleMode = [NtutVpn.ConsoleGuard]::DisableQuickEdit() }
+    # Remove runtime folders left by a crash or power loss (older than 10 minutes and
+    # not in use), including %TEMP% folders from versions before 1.2.7.
+    try {
+        $stale = [NtutVpn.RuntimeFolders]::CleanStale($appDir, '^runtime-[0-9a-f]{32}$', [TimeSpan]::FromMinutes(10))
+        $stale += [NtutVpn.RuntimeFolders]::CleanStale([IO.Path]::GetTempPath(), '^NTUT-VPN-[0-9a-f]{32}$', [TimeSpan]::FromMinutes(10))
+        if ($stale) { Write-Host "已清除 $stale 個先前殘留的執行資料夾。" }
+    } catch { }
     $runtimeNames.Add('state.txt')
     foreach ($suffix in @('.started','.cancel','.ready','.cleanup','.recovering','.error','.command')) { $runtimeNames.Add('state.txt' + $suffix) }
     Write-Host '=== 北科大 VPN / vpn.ntut.edu.tw ==='
@@ -141,7 +188,19 @@ __SUPERVISOR_CS__
     Write-Host '密碼不存檔；伺服器憑證驗證開啟；不修改防火牆規則。'
     $password = Read-Host '請輸入 VPN 密碼' -AsSecureString
     if ($password.Length -eq 0) { throw '未輸入密碼。' }
-    $result = [NtutVpn.Supervisor]::Run($exe, (Join-Path $runtimeDir 'hook.js'), (Join-Path $runtimeDir 'vpnc-script-win.js'), (Join-Path $runtimeDir 'state.txt'), $VpnUser, $password)
+    if (!$NoLog) {
+        # Private log folder: same ACL as the runtime folder (this user, SYSTEM, Administrators).
+        try {
+            $logDir = Join-Path $appDir 'logs'
+            $logInfo = [IO.Directory]::CreateDirectory($logDir, $acl)
+            $logInfo.SetAccessControl($acl)
+            [NtutVpn.DiagnosticLog]::Open($logDir, $VpnUser)
+            [NtutVpn.DiagnosticLog]::Write('=== NTUT VPN started ===')
+            Write-Host "診斷紀錄（不含密碼、cookie 與帳號）：$logDir\ntut-vpn.log；加 -NoLog 可關閉。"
+        } catch { Write-Warning ('無法建立診斷紀錄，本次不記錄：' + $_.Exception.Message) }
+    }
+    $result = [NtutVpn.Supervisor]::Run($exe, (Join-Path $runtimeDir 'hook.js'), (Join-Path $runtimeDir 'vpnc-script-win.js'), (Join-Path $runtimeDir 'state.txt'), $VpnUser, $password, [bool]$UseEsp)
+    [NtutVpn.DiagnosticLog]::Write("Supervisor stopped with code $result.")
     Write-Host "VPN 工具已停止（代碼 $result）。"
     if ($result -ne 0 -and $result -ne 130) {
         $hadFailure = $true
@@ -151,11 +210,17 @@ __SUPERVISOR_CS__
     $hadFailure = $true
     $failureMessage = $_.Exception.Message
 } finally {
+    Restore-ConsoleMode
+    if ('NtutVpn.DiagnosticLog' -as [type]) {
+        if ($hadFailure) { [NtutVpn.DiagnosticLog]::Write('[STOP] ' + $failureMessage) }
+        [NtutVpn.DiagnosticLog]::Close()
+    }
+    if ($null -ne $runtimeLock) { $runtimeLock.Dispose() }
     if ($null -ne $password) { $password.Dispose() }
     if ($null -ne $sessionLock) { $sessionLock.Dispose() }
     if ($null -ne $runtimeDir -and (Test-Path -LiteralPath $runtimeDir)) {
         $full = [IO.Path]::GetFullPath($runtimeDir)
-        $prefix = Join-Path ([IO.Path]::GetTempPath()) 'NTUT-VPN-'
+        $prefix = Join-Path ([IO.Path]::GetFullPath($appDir)) 'runtime-'
         if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
             foreach ($name in $runtimeNames) {
                 $file = Join-Path $full $name

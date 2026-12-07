@@ -29,7 +29,8 @@ function ntutTemporaryDiagnostic(suffix, value, firstOnly) {
 function ntutExistingRouteMatches(cmd) {
     if (!/^route\s+add\s/i.test(cmd)) return false;
     try {
-        var query = ws.Exec(comspec + ' /C "route print -4" 2>&1');
+        var dest = /^route\s+add\s+(\d+\.\d+\.\d+\.\d+)\s/i.exec(cmd);
+        var query = ws.Exec(comspec + ' /C "route print -4 ' + (dest ? dest[1] : '') + '" 2>&1');
         query.StdIn.Close();
         var table = query.StdOut.ReadAll();
         if (query.ExitCode != 0) return false;

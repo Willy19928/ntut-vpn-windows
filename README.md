@@ -11,7 +11,9 @@
 - **中斷後自動重連**：學校官方用戶端連線約 4 小時就會被強制中斷。本工具在連線中斷後會自動重新登入，不必回來重新輸入帳密。
 - **單一 EXE**：內含官方 OpenConnect v9.21 Windows 版、GnuTLS 與 Wintun 驅動程式庫，下載就能用。
 - **帳密不存檔**：每次啟動自己輸入帳號與密碼，密碼不會寫進命令列、設定檔或紀錄。
-- **出錯不閃退**：連線失敗時視窗會停住，可以看到並複製錯誤訊息。
+- **出錯不閃退**：連線失敗時視窗會停住，要重新按 Enter 或 Q 才關閉；連線期間誤按的按鍵不會讓視窗直接關掉。
+- **換線快、RDP 不易斷**：預設只走 HTTPS/TLS 通道，避開 ESP 重新交換金鑰時的長時間中斷；4 小時換線後立即重新登入，各階段耗時都會顯示。
+- **精簡診斷紀錄**：在 `%LOCALAPPDATA%\NTUT-VPN\logs` 留下連線事件與脫敏後的錯誤摘要，視窗關掉後仍可追查原因；不含密碼、cookie 與帳號，可用 `-NoLog` 關閉。
 - 不加 Kill Switch，不修改防火牆規則；伺服器 TLS 憑證驗證維持開啟。
 
 ## 系統需求
@@ -37,6 +39,12 @@
 # 預先帶入帳號
 .\NTUT-VPN.exe -VpnUser 帳號
 
+# 改回 ESP/UDP 通道（1.2.6 以前的預設）
+.\NTUT-VPN.exe -UseEsp
+
+# 不寫診斷紀錄
+.\NTUT-VPN.exe -NoLog
+
 # 匯出內嵌的本專案原始碼（supervisor、hook、worker、路由輔助程式）
 .\NTUT-VPN.exe -ExportSource .\NTUT-VPN-source.zip
 
@@ -51,16 +59,25 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 | OpenConnect | `--reconnect-timeout=300`，通道短暫中斷時自行重連，最多嘗試 5 分鐘 |
 | 外層監控程式 | OpenConnect 結束後，若這次曾經連線成功，就用同一組帳密重新登入 |
 
-- 重連前等待 5 秒，連續失敗時逐次拉長（5 × 失敗次數 秒），等待期間可按 Ctrl+C 取消。
-- 連線維持 60 秒以上就把失敗次數歸零；連續失敗 3 次則停止。
+- 上一輪連線穩定（例如學校每 4 小時的強制斷線）時立即重新登入，不再等待。
+- 連線失敗時依序等待 5、10、20、30 秒再試，等待期間可按 Ctrl+C 取消。連線維持 60 秒以上就把失敗次數歸零；連續失敗 5 次則停止。
 - **第一次連線就失敗**（例如密碼錯誤）時直接停止，不會反覆送出密碼。
+- 曾經連上之後，網路、DNS、TLS 或建立介面的暫時性錯誤會重試；但 OpenConnect 回報**帳密被拒或伺服器憑證驗證失敗**時立即停止，不會用存著的密碼一再嘗試。
+- 畫面訊息帶日期時間，並顯示登入與建立介面、路由設定、斷線清理各花幾秒，以及通道中斷了多久。
 - 為了能重新登入，密碼在程式執行期間以 `SecureString` 留在記憶體中，傳給 OpenConnect 時才短暫解開並立即清除；程式結束後釋放，不會寫入磁碟。
+
+## 通道模式
+
+預設加上 OpenConnect 的 `--no-dtls`，只走 HTTPS/TLS（TCP 443）通道。GlobalProtect 的 ESP/UDP 通道在定期重新交換金鑰時，曾觀察到整條通道中斷數分鐘、遠端桌面因此斷線；同樣的重新交換在 TLS 通道上沒有中斷。學校只下發 `140.124.0.0/16` 路由，TLS 的額外負擔對一般使用影響很小。
+
+若確定需要 ESP/UDP（例如大量傳輸），可加 `-UseEsp` 改回 1.2.6 以前的行為。
 
 ## 會修改什麼
 
 - 連線時依學校伺服器下發的設定，替 VPN 介面設定 IP、路由與 DNS；按 Ctrl+C 正常斷線時移除。
 - 每次啟動會建立名稱為 `NTUT-School-VPN-<隨機碼>` 的 Wintun 介面，斷線後釋放。
-- 執行期間在 `%TEMP%\NTUT-VPN-<GUID>\` 放置解開的 OpenConnect 檔案與連線狀態檔，資料夾只有目前使用者、SYSTEM 與 Administrators 可存取；正常結束時刪除。強制關閉視窗或斷電可能留下這個資料夾。
+- 執行期間在 `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>\` 放置解開的 OpenConnect 檔案與連線狀態檔，資料夾只有目前使用者、SYSTEM 與 Administrators 可存取；正常結束時刪除。不放在 `%TEMP%`，是因為 Windows 自動清理暫存檔可能刪掉連續執行多天的程式檔。強制關閉視窗或斷電可能留下這個資料夾，下次啟動時會自動清除超過 10 分鐘且沒有在使用的殘留資料夾（也包含舊版留在 `%TEMP%\NTUT-VPN-<GUID>` 的）。
+- 診斷紀錄寫在 `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log`，資料夾權限同上；超過 256 KB 時改名為 `ntut-vpn.log.1`，最多保留這兩份。內容見 [SECURITY.md](SECURITY.md)。加 `-NoLog` 則不建立也不寫入。
 
 ## 防毒軟體
 
@@ -78,9 +95,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 ### 第一次連線就失敗後停止
 
-第一次連線失敗時程式不會重試，避免反覆送出錯誤密碼。確認帳號與密碼正確後重新執行。視窗上方會顯示 OpenConnect 回報的錯誤，可以依錯誤內容判斷是帳密、憑證還是網路問題。
+第一次連線失敗時程式不會重試，避免反覆送出錯誤密碼。確認帳號與密碼正確後重新執行。視窗上方會顯示 OpenConnect 回報的錯誤，可以依錯誤內容判斷是帳密、憑證還是網路問題。之後的重連若遇到帳密被拒或憑證錯誤，也會同樣停止。
 
-### 連續重連 3 次失敗後停止
+視窗已關閉時，可以打開 `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log` 查看最後的錯誤摘要。
+
+### 連續重連 5 次失敗後停止
 
 通常是網路暫時無法連到學校。確認一般網路正常後重新執行。
 
@@ -108,7 +127,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 4. 仍無法上網時，到「網路連線」停用再啟用目前的網路卡，或直接重新開機。VPN 的路由與 DNS 設定不會寫入開機設定，重新開機一定會清除。
 
-`%TEMP%` 裡留下的 `NTUT-VPN-<GUID>` 資料夾，在沒有執行本工具時可以直接刪除。
+殘留的 `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>` 或舊版的 `%TEMP%\NTUT-VPN-<GUID>` 資料夾，下次啟動時會自動清除；沒有執行本工具時也可以直接刪除。
 
 ## 從原始碼建置
 
@@ -123,10 +142,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Sel
 3. 下載固定 commit 的 [PS2EXE](https://github.com/MScholtes/PS2EXE) 並比對 SHA-256，編譯成 x64 主控台 EXE，並嵌入 `assets/NTUT-VPN.ico` 圖示。EXE 版的提升權限改為重新啟動自己。
 4. 加上 `-SelfTest` 時執行 EXE 的自我檢查。只要 PS1 時可加 `-SkipExe`，不需要網路。
 
-重連時狀態檔的競爭狀況有獨立測試，不會連線或變更網路設定：
+回歸測試不會連線，也不會變更網路設定：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-StateRace.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Supervisor.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-RouteScript.ps1
 ```
 
 ### 專案結構
@@ -136,11 +157,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-StateRace.p
 | `src/NTUT-VPN.ps1` | 主程式範本：權限、解壓、帳密輸入、清理 |
 | `src/supervisor.cs` | 啟動 OpenConnect、判斷連線狀態與自動重連的 C# 監控程式 |
 | `src/hook.js`、`src/route-worker.js` | OpenConnect 回呼與背景路由設定，避開 OpenConnect 回呼 10 秒逾時 |
-| `src/vpnc-script-win.js` | 修改過的 vpnc-script（UTF-16LE），加入既有路由核對與錯誤診斷 |
+| `src/vpnc-script-win.js` | 修改過的 vpnc-script（UTF-16LE），加入既有路由核對與錯誤診斷，並略過不需要的查詢與清除指令 |
 | `src/route-helpers.js` | 上述修改的獨立副本，方便閱讀 |
 | `vendor/openconnect-9.21/` | 官方 OpenConnect v9.21 Windows CI 產物中的執行檔與 DLL，未修改 |
 | `assets/NTUT-VPN.ico` | EXE 圖示，由 `scripts/make-icon.ps1` 產生 |
 | `tests/Test-StateRace.ps1` | 重連時狀態檔被佔用或殘留的回歸測試 |
+| `tests/Test-Supervisor.ps1` | 重試規則、通道參數、錯誤暫停前清除按鍵、診斷紀錄脫敏、殘留執行資料夾清理的回歸測試 |
+| `tests/Test-RouteScript.ps1` | 以假的命令執行器跑 vpnc-script，核對實際執行的路由指令 |
 
 ## OpenConnect 來源
 

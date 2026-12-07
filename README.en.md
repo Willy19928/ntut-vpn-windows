@@ -11,7 +11,9 @@ A single-file Windows tool for connecting to the National Taipei University of T
 - **Automatic reconnect**: the university's official client is forcibly disconnected after about 4 hours. This tool logs in again on its own when the connection drops, without asking for your credentials again.
 - **One EXE**: bundles the official OpenConnect v9.21 Windows build, GnuTLS and the Wintun driver library.
 - **Nothing saved**: you type the username and password at every start. The password never goes on a command line, into a config file or into a log.
-- **Errors stay visible**: on failure the window waits for Enter, so the error can be read and copied.
+- **Errors stay visible**: on failure the window waits for a fresh Enter or Q, so the error can be read and copied; keys pressed earlier during the session cannot close it.
+- **Fast, RDP-friendly reconnects**: the HTTPS/TLS tunnel is the default, avoiding multi-minute outages during ESP rekeys; after the 4-hour disconnect it logs in again at once and shows how long each step took.
+- **Small diagnostic log**: connection events and a redacted error summary in `%LOCALAPPDATA%\NTUT-VPN\logs`, so a failure can be traced after the window closes. No password, cookies or username; `-NoLog` turns it off.
 - No kill switch and no firewall changes; server TLS certificate verification stays on.
 
 ## Requirements
@@ -37,6 +39,12 @@ Other options:
 # Pre-fill the username
 .\NTUT-VPN.exe -VpnUser your-id
 
+# Use the ESP/UDP tunnel again (the default before 1.2.7)
+.\NTUT-VPN.exe -UseEsp
+
+# Do not write the diagnostic log
+.\NTUT-VPN.exe -NoLog
+
 # Export this project's embedded source (supervisor, hook, worker, route helpers)
 .\NTUT-VPN.exe -ExportSource .\NTUT-VPN-source.zip
 
@@ -53,16 +61,25 @@ The console messages are in Traditional Chinese.
 | OpenConnect | `--reconnect-timeout=300`: reconnects the tunnel by itself for up to 5 minutes after a short outage |
 | Outer supervisor | When OpenConnect exits after a connection that had succeeded, logs in again with the same credentials |
 
-- It waits 5 seconds before reconnecting, longer after repeated failures (5 × failures seconds); Ctrl+C cancels the wait.
-- A connection that stays up for 60 seconds resets the failure count; 3 failures in a row stop the tool.
+- After a stable session (such as the university's 4-hour disconnect) it logs in again immediately.
+- After a failure it waits 5, 10, 20 and then 30 seconds before retrying; Ctrl+C cancels the wait. A connection that stays up for 60 seconds resets the failure count; 5 failures in a row stop the tool.
 - If the **first** connection fails (for example a wrong password), the tool stops instead of sending the password again and again.
+- Once connected, temporary network, DNS, TLS or adapter errors are retried, but if OpenConnect reports **rejected credentials or a failed server certificate check** the tool stops instead of retrying with the saved password.
+- Messages carry the date and time and show how long login and adapter creation, route setup and cleanup took, and how long the tunnel was down.
 - To be able to log in again, the password stays in memory as a `SecureString` while the tool runs. It is decoded only briefly when handed to OpenConnect and cleared right away, released when the tool exits, and never written to disk.
+
+## Tunnel mode
+
+By default OpenConnect runs with `--no-dtls`, using only the HTTPS/TLS (TCP 443) tunnel. GlobalProtect's ESP/UDP tunnel was seen to stop passing traffic for minutes during its periodic rekey, dropping Remote Desktop sessions; the same rekey on the TLS tunnel caused no interruption. The university only pushes the `140.124.0.0/16` route, so TLS's extra overhead hardly matters for normal use.
+
+If you do need ESP/UDP (for example for bulk transfers), `-UseEsp` restores the behavior from before 1.2.7.
 
 ## What it changes
 
 - While connected, it sets the VPN adapter's IP, routes and DNS as pushed by the university server, and removes them on a normal Ctrl+C disconnect.
 - Each start creates a Wintun adapter named `NTUT-School-VPN-<random>`, released after disconnecting.
-- While running, it unpacks OpenConnect and keeps connection state in `%TEMP%\NTUT-VPN-<GUID>\`, a folder only the current user, SYSTEM and Administrators can access. A normal exit deletes it; closing the window forcibly or a power loss can leave it behind.
+- While running, it unpacks OpenConnect and keeps connection state in `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>\`, a folder only the current user, SYSTEM and Administrators can access. A normal exit deletes it. It is not in `%TEMP%` because Windows' automatic temp cleanup could delete the files of a session running for days. Closing the window forcibly or a power loss can leave it behind; the next start removes leftover folders that are older than 10 minutes and not in use (including `%TEMP%\NTUT-VPN-<GUID>` folders from earlier versions).
+- The diagnostic log is `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log`, with the same folder permissions. Past 256 KB it is renamed to `ntut-vpn.log.1`, so at most these two files are kept. See [SECURITY.md](SECURITY.md) for what is recorded. With `-NoLog` nothing is created or written.
 
 ## Antivirus
 
@@ -80,9 +97,11 @@ Only one copy can run per Windows sign-in session. Stop the other VPN window (pr
 
 ### The first connection fails and the tool stops
 
-The tool does not retry a first connection that fails, so a wrong password is not sent again and again. Check the username and password and run it again. The error reported by OpenConnect is shown above in the window and tells whether it is a credential, certificate or network problem.
+The tool does not retry a first connection that fails, so a wrong password is not sent again and again. Check the username and password and run it again. The error reported by OpenConnect is shown above in the window and tells whether it is a credential, certificate or network problem. A later reconnect that hits rejected credentials or a certificate error stops the same way.
 
-### It stops after 3 failed reconnects
+If the window is already closed, open `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log` for the last error summary.
+
+### It stops after 5 failed reconnects
 
 Usually the university could not be reached for a while. Check that your normal internet works and run it again.
 
@@ -110,7 +129,7 @@ Closing the window, a crash or a power loss skips the disconnect cleanup, which 
 
 4. If there is still no internet, disable and re-enable your network adapter in Network Connections, or restart Windows. VPN routes and DNS settings are not saved to the startup configuration, so a restart always clears them.
 
-A leftover `NTUT-VPN-<GUID>` folder in `%TEMP%` can be deleted whenever the tool is not running.
+Leftover `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>` folders, or `%TEMP%\NTUT-VPN-<GUID>` folders from earlier versions, are removed at the next start; they can also be deleted whenever the tool is not running.
 
 ## Building from source
 
@@ -125,10 +144,12 @@ This writes `dist\NTUT-VPN.ps1`, `dist\NTUT-VPN.exe` and `dist\SHA256SUMS`. The 
 3. Downloads [PS2EXE](https://github.com/MScholtes/PS2EXE) at a pinned commit, checks its SHA-256, and compiles an x64 console EXE with the `assets/NTUT-VPN.ico` icon. The EXE elevates by restarting itself.
 4. With `-SelfTest`, runs the EXE's self test. Use `-SkipExe` to build only the PS1, which needs no network.
 
-A separate test covers the state-file race during reconnects. It does not connect or change network settings:
+The regression tests do not connect or change network settings:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-StateRace.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Supervisor.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-RouteScript.ps1
 ```
 
 ### Layout
@@ -138,11 +159,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-StateRace.p
 | `src/NTUT-VPN.ps1` | Main script template: elevation, unpacking, credential prompts, cleanup |
 | `src/supervisor.cs` | C# supervisor that starts OpenConnect, tracks connection state and reconnects |
 | `src/hook.js`, `src/route-worker.js` | OpenConnect callback and background route setup, which avoids OpenConnect's 10-second callback timeout |
-| `src/vpnc-script-win.js` | Modified vpnc-script (UTF-16LE) that verifies existing routes and records routing errors |
+| `src/vpnc-script-win.js` | Modified vpnc-script (UTF-16LE) that verifies existing routes, records routing errors and skips unneeded queries and deletions |
 | `src/route-helpers.js` | A standalone copy of those changes for reading |
 | `vendor/openconnect-9.21/` | Executables and DLLs from the official OpenConnect v9.21 Windows CI build, unmodified |
 | `assets/NTUT-VPN.ico` | EXE icon, generated by `scripts/make-icon.ps1` |
 | `tests/Test-StateRace.ps1` | Regression test for state files that are locked or left over during reconnects |
+| `tests/Test-Supervisor.ps1` | Regression tests for the retry rules, tunnel arguments, clearing keys before the error pause, log redaction and leftover runtime folder cleanup |
+| `tests/Test-RouteScript.ps1` | Runs vpnc-script with a fake command runner and checks the exact routing commands |
 
 ## OpenConnect source
 
