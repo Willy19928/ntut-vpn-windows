@@ -1,9 +1,11 @@
 using System.ComponentModel;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace NtutVpn {
@@ -12,8 +14,8 @@ namespace NtutVpn {
             // OpenConnect's Windows strftime time-zone suffix can already contain
             // replacement characters before it reaches our pipe. Rebuild only that
             // display suffix from Windows, preserving the reported local date/time.
-            var match = System.Text.RegularExpressions.Regex.Match(line,
-                @"^(Session authentication will expire at )([A-Za-z]{3}, \d{1,2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2})(?:\s+.*)?$");
+            var match = Regex.Match(line,
+                @"^((?:\[[^\]]+\] )?Session authentication will expire at )([A-Za-z]{3}, \d{1,2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2})(?:\s+.*)?$");
             DateTime expiry;
             if (match.Success && DateTime.TryParseExact(match.Groups[2].Value,
                 "ddd, d MMM yyyy HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture,
@@ -48,7 +50,56 @@ namespace NtutVpn {
                 }
             }
         }
-        public static int Run(string exe, string hook, string routeScript, string stateFile, string user, SecureString password) {
+
+        // Retry policy. Settable only so the regression test can run without waiting.
+        public static int MaxFailures = 5;
+        public static int[] RetryDelays = { 5, 10, 20, 30 };
+        public static int StableSeconds = 60;
+        // Seconds before the next session. A session that stayed up (such as the
+        // server's routine disconnect every few hours) restarts at once.
+        public static int RestartDelay(int failures) {
+            if (failures <= 0) return 0;
+            return RetryDelays[Math.Min(failures, RetryDelays.Length) - 1];
+        }
+        // Output that means retrying with the same password cannot help, or risks
+        // locking the account: rejected credentials or a server certificate failure.
+        // OpenConnect's generic "Failed to complete authentication" also follows
+        // network errors during login, so that line alone is not treated as fatal.
+        static readonly Regex CredentialFailure = new Regex(
+            @"(invalid|incorrect|wrong|denied|rejected|locked|disabled|expired)\b.*\b(user(name)?|password|passcode|credential|account|login)" +
+            @"|\b(user(name)?|password|passcode|credential|account|login)\b.*\b(invalid|incorrect|wrong|denied|rejected|locked|disabled|expired)\b" +
+            @"|\b(authentication|login|auth) (failed|failure|error)" +
+            @"|\bHTTP/1\.[01] 40[13]\b|\b40[13] (Unauthorized|Forbidden)\b",
+            RegexOptions.IgnoreCase);
+        static readonly Regex CertificateFailure = new Regex(
+            @"certificate.*(fail|invalid|untrusted|not trusted|expired|revoked|mismatch|does not match)|verif\w* failed|--servercert",
+            RegexOptions.IgnoreCase);
+        public static bool IsFatalOutput(IEnumerable<string> lines) {
+            foreach (string line in lines) {
+                if (line == null) continue;
+                if (line.IndexOf("Session authentication will expire", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (CredentialFailure.IsMatch(line) || CertificateFailure.IsMatch(line)) return true;
+            }
+            return false;
+        }
+        public static string OpenConnectArguments(string user, string token, string hook, bool useEsp) {
+            // Without --no-dtls, GlobalProtect uses ESP over UDP. Its periodic rekey
+            // rebuilds the ESP keys and was observed to black-hole the tunnel for
+            // minutes, dropping RDP sessions; the HTTPS tunnel survives the same rekey.
+            return "--protocol=gp --usergroup=gateway --user=" + user +
+                " --interface=NTUT-School-VPN-" + token.Substring(0, 12) +
+                (useEsp ? "" : " --no-dtls") +
+                " --timestamp --passwd-on-stdin --non-inter --reconnect-timeout=300 --script=\"" +
+                hook + "\" vpn.ntut.edu.tw";
+        }
+        static void Say(string format, params object[] args) {
+            string message = args.Length == 0 ? format : string.Format(format, args);
+            Console.WriteLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + message);
+            DiagnosticLog.Write(message);
+        }
+        static string Seconds(Stopwatch watch) { return watch.Elapsed.TotalSeconds.ToString("0.0"); }
+
+        public static int Run(string exe, string hook, string routeScript, string stateFile, string user, SecureString password, bool useEsp) {
             bool cancelled = false;
             ConsoleCancelEventHandler handler = delegate(object s, ConsoleCancelEventArgs e) {
                 e.Cancel = true;
@@ -57,10 +108,16 @@ namespace NtutVpn {
             Console.CancelKeyPress += handler;
             try {
                 int failures = 0;
-                while (failures < 3 && !Volatile.Read(ref cancelled)) {
+                // Whether any session in this run has connected. Only the very first
+                // connection stops on any error; later ones retry transient failures.
+                bool anySessionConnected = false;
+                var outage = new Stopwatch(); // Time without a usable tunnel, across sessions.
+                Say("[VPN] Tunnel mode: {0}.", useEsp ? "ESP/UDP (-UseEsp)" : "HTTPS/TLS only (--no-dtls)");
+                while (failures < MaxFailures && !Volatile.Read(ref cancelled)) {
                     // A fresh token prevents arbitrary server messages imitating hook events.
                     string token = Guid.NewGuid().ToString("N");
                     var lines = new ConcurrentQueue<string>();
+                    var recent = new Queue<string>();
                     var info = new ProcessStartInfo(exe);
                     info.UseShellExecute = false;
                     info.CreateNoWindow = false; // Share console: Ctrl+C also reaches OpenConnect.
@@ -72,15 +129,13 @@ namespace NtutVpn {
                     info.RedirectStandardInput = true;
                     info.RedirectStandardOutput = true;
                     info.RedirectStandardError = true;
-                    info.Arguments = "--protocol=gp --usergroup=gateway --user=" + user +
-                        " --interface=NTUT-School-VPN-" + token.Substring(0, 12) + " --passwd-on-stdin --non-inter --reconnect-timeout=300 --script=\"" +
-                        hook + "\" vpn.ntut.edu.tw";
+                    info.Arguments = OpenConnectArguments(user, token, hook, useEsp);
                     info.EnvironmentVariables["NTUT_ROUTE_SCRIPT"] = routeScript;
                     info.EnvironmentVariables["NTUT_ROUTE_WORKER"] = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(hook), "route-worker.js");
                     info.EnvironmentVariables["NTUT_EVENT_TOKEN"] = token;
                     info.EnvironmentVariables["NTUT_STATE_FILE"] = stateFile;
                     ClearSessionFiles(stateFile);
-                    Console.WriteLine("[VPN] Starting; consecutive failures: {0}/3. Ctrl+C disconnects.", failures);
+                    Say("[VPN] Starting; consecutive failures: {0}/{1}. Ctrl+C disconnects.", failures, MaxFailures);
                     using (var job = new ChildJob()) using (var child = new Process()) {
                         child.StartInfo = info;
                         child.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if(e.Data != null) lines.Enqueue(DisplayOutput(e.Data)); };
@@ -93,10 +148,12 @@ namespace NtutVpn {
                         var stopWait = new Stopwatch();
                         var setupWait = new Stopwatch();
                         var exitWait = new Stopwatch();
+                        var login = new Stopwatch();
+                        var cleanup = new Stopwatch();
                         bool setupFailed = false;
                         string lastState = "";
                         try {
-                            child.Start(); started = true; job.Assign(child);
+                            child.Start(); started = true; job.Assign(child); login.Start();
                             child.BeginOutputReadLine(); child.BeginErrorReadLine();
                             IntPtr ptr = Marshal.SecureStringToBSTR(password);
                             try {
@@ -113,43 +170,56 @@ namespace NtutVpn {
                                 string line;
                                 while (lines.TryDequeue(out line)) {
                                     Console.WriteLine(line); // No raw client output is written to disk.
+                                    recent.Enqueue(line); if (recent.Count > 40) recent.Dequeue();
                                 }
                                 string state = ReadShared(stateFile);
                                 if (state != lastState) {
                                     lastState = state;
-                                    if (state.StartsWith(token + ":connected:", StringComparison.Ordinal)) {
-                                        everConnected = true; connected.Restart();
+                                    if (state.StartsWith(token + ":connected:", StringComparison.Ordinal) ||
+                                        state.StartsWith(token + ":reconnected:", StringComparison.Ordinal)) {
+                                        bool again = state.StartsWith(token + ":reconnected:", StringComparison.Ordinal);
+                                        everConnected = true; anySessionConnected = true; connected.Restart();
+                                        if (again) Say("[VPN] Tunnel re-established by OpenConnect (reconnect or rekey).");
+                                        else if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; starting stability timer.", Seconds(setupWait));
+                                        else Say("[VPN] Routing hook completed; starting stability timer.");
+                                        if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
                                         setupWait.Reset();
-                                        Console.WriteLine("[VPN] Routing hook completed; starting stability timer.");
                                     } else if (state.StartsWith(token + ":configuring:", StringComparison.Ordinal)) {
-                                        if (!setupWait.IsRunning) setupWait.Start();
+                                        if (!setupWait.IsRunning) {
+                                            setupWait.Start();
+                                            if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
+                                        }
                                         connected.Reset();
                                         string[] fields = state.Split(new char[] { ':' }, 4);
-                                        Console.WriteLine("[VPN] Configuring routes/DNS{0}", fields.Length == 4 ? ": " + fields[3] : "...");
+                                        Say("[VPN] Configuring routes/DNS{0}", fields.Length == 4 && fields[3].Length != 0 ? ": " + fields[3] : "...");
                                     } else if (state.StartsWith(token + ":setup-error:", StringComparison.Ordinal)) {
                                         setupFailed = true; setupWait.Reset(); connected.Reset();
-                                        Console.WriteLine("[ERROR] Network configuration failed: {0}", state.Substring(token.Length + 1));
-                                    } else if (state.StartsWith(token + ":recovering:", StringComparison.Ordinal) ||
-                                               state.StartsWith(token + ":disconnecting:", StringComparison.Ordinal)) {
+                                        Say("[ERROR] Network configuration failed: {0}", state.Substring(token.Length + 1));
+                                    } else if (state.StartsWith(token + ":recovering:", StringComparison.Ordinal)) {
                                         connected.Reset();
-                                        if (state.StartsWith(token + ":disconnecting:", StringComparison.Ordinal)) setupWait.Reset();
-                                        Console.WriteLine("[VPN] Recovering or cleaning up this VPN's network configuration...");
+                                        if (!outage.IsRunning && everConnected) outage.Start();
+                                        Say("[VPN] Tunnel interrupted; OpenConnect is reconnecting (attempt-reconnect).");
+                                    } else if (state.StartsWith(token + ":disconnecting:", StringComparison.Ordinal)) {
+                                        connected.Reset(); setupWait.Reset(); cleanup.Restart();
+                                        if (!outage.IsRunning && everConnected) outage.Start();
+                                        Say("[VPN] Cleaning up this VPN's network configuration...");
                                     } else if (state.StartsWith(token + ":disconnected:", StringComparison.Ordinal)) {
                                         connected.Reset();
-                                        Console.WriteLine("[VPN] Tunnel interrupted; OpenConnect is handling recovery.");
+                                        if (cleanup.IsRunning) { Say("[VPN] Network cleanup took {0}s.", Seconds(cleanup)); cleanup.Reset(); }
+                                        else Say("[VPN] Network configuration removed.");
                                     } else if (state.StartsWith(token + ":cancelled:", StringComparison.Ordinal)) {
-                                        Console.WriteLine("[VPN] Route/DNS setup skipped because this session is disconnecting.");
+                                        Say("[VPN] Route/DNS setup skipped because this session is disconnecting.");
                                     }
                                 }
-                                if (connected.IsRunning && connected.Elapsed.TotalSeconds >= 60 && !stable) {
+                                if (connected.IsRunning && connected.Elapsed.TotalSeconds >= StableSeconds && !stable) {
                                     failures = 0; stable = true;
-                                    Console.WriteLine("[VPN] Stable for 60 seconds; failure count reset.");
+                                    Say("[VPN] Stable for {0} seconds; failure count reset.", StableSeconds);
                                 }
                                 if (setupWait.IsRunning && setupWait.Elapsed.TotalSeconds >= 120) {
                                     setupFailed = true; setupWait.Reset();
-                                    Console.WriteLine("[ERROR] Route/DNS setup exceeded 120 seconds; inspect network configuration.");
+                                    Say("[ERROR] Route/DNS setup exceeded 120 seconds; inspect network configuration.");
                                     string lastCommand = ReadShared(stateFile + ".command");
-                                    if (lastCommand.Length != 0) Console.WriteLine("[ERROR] Last routing command: " + lastCommand);
+                                    if (lastCommand.Length != 0) Say("[ERROR] Last routing command: " + lastCommand);
                                 }
                                 if (setupFailed && !child.HasExited) { child.Kill(); child.WaitForExit(); exited = true; }
                                 if (exited) {
@@ -158,17 +228,17 @@ namespace NtutVpn {
                                     if (!wasStarted || cleaned || setupFailed) break;
                                     if (!exitWait.IsRunning) exitWait.Start();
                                     if (exitWait.Elapsed.TotalSeconds >= 60) {
-                                        Console.WriteLine("[WARNING] Network cleanup did not finish in 60 seconds; inspect routes/DNS."); break;
+                                        Say("[WARNING] Network cleanup did not finish in 60 seconds; inspect routes/DNS."); break;
                                     }
                                     Thread.Sleep(100); continue;
                                 }
                                 if (child.WaitForExit(100)) { child.WaitForExit(); exited = true; continue; }
                                 if (Volatile.Read(ref cancelled) && !stopping) {
                                     stopping = true; stopWait.Start();
-                                    Console.WriteLine("[VPN] Waiting up to 60 seconds for OpenConnect cleanup...");
+                                    Say("[VPN] Waiting up to 60 seconds for OpenConnect cleanup...");
                                 }
                                 if (stopping && stopWait.Elapsed.TotalSeconds >= 60) {
-                                    Console.WriteLine("[WARNING] Graceful exit timed out. Stopping this child only; inspect adapter/routes/DNS.");
+                                    Say("[WARNING] Graceful exit timed out. Stopping this child only; inspect adapter/routes/DNS.");
                                     child.Kill(); child.WaitForExit(); break;
                                 }
                             }
@@ -176,33 +246,193 @@ namespace NtutVpn {
                             string tail;
                             while (lines.TryDequeue(out tail)) {
                                 if (!tail.StartsWith(token + ":", StringComparison.Ordinal)) Console.WriteLine(tail);
+                                recent.Enqueue(tail); if (recent.Count > 40) recent.Dequeue();
                             }
+                            DiagnosticLog.WriteTail(recent, 30);
                             if (Volatile.Read(ref cancelled)) return 130;
-                            if (setupFailed) return 1;
-                            Console.WriteLine("[VPN] OpenConnect exited: {0}; connected event observed: {1}.", child.ExitCode, everConnected);
-                            // Authentication errors, certificate failures, and hook failures are
-                            // deliberately NOT replayed automatically using the saved password.
-                            if (child.ExitCode != 0 && !everConnected) {
-                                Console.WriteLine("[STOP] Initial connection failed. Check the error before trying again.");
-                                return child.ExitCode;
+                            if (everConnected && !outage.IsRunning) outage.Start();
+                            Say("[VPN] OpenConnect exited: {0}; connected this session: {1}.", child.ExitCode, everConnected);
+                            if (!stable) {
+                                // The first connection of a run stops on any error, so a wrong
+                                // password or setting is never replayed automatically.
+                                if (!anySessionConnected) {
+                                    if (setupFailed) return 1;
+                                    if (child.ExitCode != 0) {
+                                        Say("[STOP] Initial connection failed. Check the error before trying again.");
+                                        return child.ExitCode;
+                                    }
+                                }
+                                if (IsFatalOutput(recent)) {
+                                    Say("[STOP] Authentication or certificate error; not retrying with the saved password.");
+                                    return child.ExitCode != 0 ? child.ExitCode : 1;
+                                }
+                                failures++;
                             }
-                            if (!stable) failures++;
                         } finally {
                             if (started && !child.HasExited) {
-                                Console.WriteLine("[WARNING] Unexpected supervisor exit. Stopping its child; network cleanup is unverified.");
+                                Say("[WARNING] Unexpected supervisor exit. Stopping its child; network cleanup is unverified.");
                                 child.Kill(); child.WaitForExit();
                             }
                         }
                     }
-                    if (failures >= 3) break;
-                    int delay = 5 * Math.Max(failures, 1);
-                    Console.WriteLine("[VPN] Restarting in {0} seconds.", delay);
+                    if (failures >= MaxFailures) break;
+                    int delay = RestartDelay(failures);
+                    if (failures == 0) Say("[VPN] Previous session was stable; reconnecting now.");
+                    else Say("[VPN] Restarting in {0} seconds (failure {1}/{2}).", delay, failures, MaxFailures);
                     for (int i = 0; i < delay * 10 && !Volatile.Read(ref cancelled); i++) Thread.Sleep(100);
                 }
                 if (Volatile.Read(ref cancelled)) return 130;
-                Console.WriteLine("[STOP] Three consecutive unstable sessions. Automatic retries stopped.");
+                Say("[STOP] {0} consecutive unstable sessions. Automatic retries stopped.", MaxFailures);
                 return 1;
             } finally { Console.CancelKeyPress -= handler; }
+        }
+    }
+
+    // Optional local diagnostic log: supervisor events plus a redacted tail of
+    // OpenConnect output when a session ends. Never the password (it is only ever
+    // written to OpenConnect's stdin), and cookies, tokens, query strings, long
+    // secret-like strings and the VPN username are masked before writing.
+    public static class DiagnosticLog {
+        public static long MaxBytes = 256 * 1024;
+        static string path;
+        static string user;
+        static readonly object gate = new object();
+        public static string FilePath { get { return path; } }
+        // directory must already exist with a private ACL; null disables logging.
+        public static void Open(string directory, string vpnUser) {
+            lock (gate) {
+                path = string.IsNullOrEmpty(directory) ? null : System.IO.Path.Combine(directory, "ntut-vpn.log");
+                user = vpnUser;
+            }
+        }
+        public static void Close() { lock (gate) { path = null; user = null; } }
+        static readonly Regex[] Secrets = {
+            // name=value pairs whose name suggests a secret (cookies, tokens, keys, passwords, user names).
+            new Regex(@"(?i)\b([\w.-]*(cookie|token|auth|session|sess|pass|pwd|secret|key|sig|user|portal|otp|saml)[\w.-]*)\s*([=:])\s*(""[^""]*""|'[^']*'|[^\s&;,]+)"),
+            // HTTP cookie headers.
+            new Regex(@"(?i)\b(set-cookie|cookie|authorization)\s*:.*$"),
+            // URL query strings can carry login tokens.
+            new Regex(@"\?[^\s""']+"),
+            // Long hex or base64-like runs (session tokens, cookies, keys). "-" is left out
+            // so hyphenated names such as NTUT-School-VPN-<id> stay readable.
+            new Regex(@"[A-Za-z0-9+/_=]{24,}"),
+        };
+        // Redaction for OpenConnect output, which can echo server data.
+        public static string Redact(string line, string vpnUser) {
+            if (line == null) return "";
+            string value = line;
+            value = Secrets[0].Replace(value, "$1$3<redacted>");
+            value = Secrets[1].Replace(value, "$1: <redacted>");
+            value = Secrets[2].Replace(value, "?<redacted>");
+            value = Secrets[3].Replace(value, "<redacted>");
+            return MaskUser(value, vpnUser);
+        }
+        // Mask the username only where it stands alone, so digits inside an
+        // address or time are never mistaken for it.
+        public static string MaskUser(string line, string vpnUser) {
+            if (line == null) return "";
+            if (string.IsNullOrEmpty(vpnUser)) return line;
+            return Regex.Replace(line, @"(?<![A-Za-z0-9])" + Regex.Escape(vpnUser) + @"(?![A-Za-z0-9])", "<user>", RegexOptions.IgnoreCase);
+        }
+        // Writes this tool's own status message (only the username is masked).
+        public static void Write(string message) {
+            lock (gate) {
+                if (path == null) return;
+                try {
+                    var file = new System.IO.FileInfo(path);
+                    if (file.Exists && file.Length > MaxBytes) {
+                        string old = path + ".1";
+                        if (System.IO.File.Exists(old)) System.IO.File.Delete(old);
+                        System.IO.File.Move(path, old);
+                    }
+                    using (var stream = new System.IO.FileStream(path, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                    using (var writer = new System.IO.StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                        writer.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + MaskUser(message, user));
+                } catch (System.IO.IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        public static void WriteTail(IEnumerable<string> lines, int count) {
+            if (path == null) return;
+            var all = new List<string>(lines);
+            int start = Math.Max(0, all.Count - count);
+            Write("--- last OpenConnect output (redacted) ---");
+            for (int i = start; i < all.Count; i++) Write("  " + Redact(all[i], user));
+            Write("--- end ---");
+        }
+    }
+
+    // Private runtime folders. A running instance holds runtime.lock open, so a
+    // later start can remove folders left by a crash or power loss without touching
+    // one that is still in use.
+    public static class RuntimeFolders {
+        public const string LockName = "runtime.lock";
+        public static System.IO.FileStream Hold(string directory) {
+            return new System.IO.FileStream(System.IO.Path.Combine(directory, LockName), System.IO.FileMode.CreateNew,
+                System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+        }
+        static bool Busy(string path) {
+            if (!System.IO.File.Exists(path)) return false;
+            try {
+                using (new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)) { }
+                return false;
+            } catch (System.IO.IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+        // In use if its lock is held, or if its OpenConnect is running (folders from
+        // versions before 1.2.7 have no lock file).
+        public static bool InUse(string directory) {
+            return Busy(System.IO.Path.Combine(directory, LockName)) || Busy(System.IO.Path.Combine(directory, "openconnect.exe"));
+        }
+        // Removes folders directly under parent whose name matches pattern, that are
+        // older than minAge and not in use. Errors are ignored; returns the count removed.
+        public static int CleanStale(string parent, string pattern, TimeSpan minAge) {
+            int removed = 0;
+            if (string.IsNullOrEmpty(parent) || !System.IO.Directory.Exists(parent)) return 0;
+            var name = new Regex(pattern, RegexOptions.IgnoreCase);
+            string[] folders;
+            try { folders = System.IO.Directory.GetDirectories(parent); }
+            catch (System.IO.IOException) { return 0; }
+            catch (UnauthorizedAccessException) { return 0; }
+            foreach (string folder in folders) {
+                try {
+                    var info = new System.IO.DirectoryInfo(folder);
+                    if (!name.IsMatch(info.Name)) continue;
+                    if ((info.Attributes & System.IO.FileAttributes.ReparsePoint) != 0) continue;
+                    if (DateTime.UtcNow - info.CreationTimeUtc < minAge) continue;
+                    if (InUse(folder)) continue;
+                    System.IO.Directory.Delete(folder, true);
+                    removed++;
+                } catch (System.IO.IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return removed;
+        }
+    }
+
+    // Console input helpers for the interactive window.
+    public static class ConsoleGuard {
+        const int StdInput = -10;
+        const uint QuickEdit = 0x0040, ExtendedFlags = 0x0080;
+        [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr GetStdHandle(int handle);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetConsoleMode(IntPtr handle, uint mode);
+        [DllImport("kernel32.dll", SetLastError=true)] static extern bool FlushConsoleInputBuffer(IntPtr handle);
+        // Quick Edit freezes output while text is selected, and Enter pressed to leave a
+        // selection can stay queued. Returns the previous mode, or -1 without a console.
+        public static long DisableQuickEdit() {
+            IntPtr handle = GetStdHandle(StdInput);
+            uint mode;
+            if (!GetConsoleMode(handle, out mode)) return -1;
+            if (!SetConsoleMode(handle, (mode & ~QuickEdit) | ExtendedFlags)) return -1;
+            return mode;
+        }
+        public static void RestoreMode(long mode) {
+            if (mode >= 0) SetConsoleMode(GetStdHandle(StdInput), (uint)mode | ExtendedFlags);
+        }
+        // Drop every key typed earlier, so a stale Enter cannot answer a later prompt.
+        public static bool FlushInput() {
+            return FlushConsoleInputBuffer(GetStdHandle(StdInput));
         }
     }
 }

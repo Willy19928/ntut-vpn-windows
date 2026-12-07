@@ -37,7 +37,7 @@ if (reason == "pre-init") {
 if (reason == "attempt-reconnect") { write(state + ".recovering", token); report("recovering"); WScript.Quit(0); }
 if (reason == "reconnect") {
     remove(state + ".recovering");
-    if (owned(state + ".ready")) report("connected");
+    if (owned(state + ".ready")) report("reconnected");
     WScript.Quit(0);
 }
 if (reason == "connect") { write(state + ".started", token); report("configuring"); }
