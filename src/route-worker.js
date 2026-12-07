@@ -25,6 +25,13 @@ function report(value, detail) { writeText(state, token + ":" + value + ":" + ne
 var cscript = shell.ExpandEnvironmentStrings("%SystemRoot%\\System32\\cscript.exe");
 var command = '"' + cscript + '" //Nologo //E:JScript "' + route + '"';
 var acquired = false, start = new Date().getTime(), result = 1;
+// The supervisor ends this process tree as soon as it sees .cleanup, so .cleanup is
+// always written last: after the final report and after the lock is released.
+function releaseLock() {
+    if (!acquired) return;
+    acquired = false;
+    try { if (fso.FolderExists(lock)) fso.DeleteFolder(lock, false); } catch (e) { }
+}
 try {
     while (!acquired && new Date().getTime() - start < 120000) {
         try { fso.CreateFolder(lock); acquired = true; }
@@ -38,7 +45,9 @@ try {
         result = shell.Run(command, 0, true);
         if (reason == "disconnect") {
             remove(state + ".ready");
-            writeText(state + ".cleanup", token + ":" + result, false); report("disconnected", String(result));
+            report("disconnected", String(result));
+            releaseLock();
+            writeText(state + ".cleanup", token + ":" + result, false);
         } else if (result == 0 && !owned(state + ".cancel")) {
             writeText(state + ".ready", token, false);
             report(owned(state + ".recovering") ? "recovering" : "connected");
@@ -52,14 +61,15 @@ try {
             }
             env("reason") = "disconnect";
             var cleanupResult = shell.Run(command, 0, true);
-            writeText(state + ".cleanup", token + ":" + cleanupResult, false);
             report("setup-error", "route exit=" + result + "; cleanup exit=" + cleanupResult + "\r\n" + errorDetail);
+            releaseLock();
+            writeText(state + ".cleanup", token + ":" + cleanupResult, false);
         }
     }
 } catch (error) {
     try { report("setup-error", error.message || String(error)); } catch (ignored) { }
     result = 1;
 } finally {
-    if (acquired && fso.FolderExists(lock)) fso.DeleteFolder(lock, false);
+    releaseLock();
 }
 WScript.Quit(result);

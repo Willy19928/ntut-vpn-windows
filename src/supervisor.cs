@@ -3,10 +3,14 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace NtutVpn {
     public static class Supervisor {
@@ -82,12 +86,13 @@ namespace NtutVpn {
             }
             return false;
         }
+        public static string InterfaceName(string token) { return "NTUT-School-VPN-" + token.Substring(0, 12); }
         public static string OpenConnectArguments(string user, string token, string hook, bool useEsp) {
             // Without --no-dtls, GlobalProtect uses ESP over UDP. Its periodic rekey
             // rebuilds the ESP keys and was observed to black-hole the tunnel for
             // minutes, dropping RDP sessions; the HTTPS tunnel survives the same rekey.
             return "--protocol=gp --usergroup=gateway --user=" + user +
-                " --interface=NTUT-School-VPN-" + token.Substring(0, 12) +
+                " --interface=" + InterfaceName(token) +
                 (useEsp ? "" : " --no-dtls") +
                 " --timestamp --passwd-on-stdin --non-inter --reconnect-timeout=300 --script=\"" +
                 hook + "\" vpn.ntut.edu.tw";
@@ -113,6 +118,7 @@ namespace NtutVpn {
                 bool anySessionConnected = false;
                 var outage = new Stopwatch(); // Time without a usable tunnel, across sessions.
                 Say("[VPN] Tunnel mode: {0}.", useEsp ? "ESP/UDP (-UseEsp)" : "HTTPS/TLS only (--no-dtls)");
+                foreach (string message in AdapterLeftovers.Sweep()) Say(message);
                 while (failures < MaxFailures && !Volatile.Read(ref cancelled)) {
                     // A fresh token prevents arbitrary server messages imitating hook events.
                     string token = Guid.NewGuid().ToString("N");
@@ -151,7 +157,60 @@ namespace NtutVpn {
                         var login = new Stopwatch();
                         var cleanup = new Stopwatch();
                         bool setupFailed = false;
+                        bool sawConfiguring = false;
                         string lastState = "";
+                        string phase = "";
+                        string adapterGuid = null;
+                        string interfaceName = InterfaceName(token);
+                        // hook.js and route-worker.js both report "configuring" and
+                        // "disconnecting" (with different text), so a repeated phase is
+                        // shown once and its timer keeps the first start.
+                        Action<string> handleState = delegate(string state) {
+                            if (state == lastState) return;
+                            lastState = state;
+                            if (!state.StartsWith(token + ":", StringComparison.Ordinal)) return;
+                            string[] fields = state.Split(new char[] { ':' }, 4);
+                            if (fields.Length < 2) return;
+                            string kind = fields[1];
+                            bool repeat = kind == phase;
+                            phase = kind;
+                            if (kind == "connected" || kind == "reconnected") {
+                                everConnected = true; anySessionConnected = true; connected.Restart();
+                                if (kind == "reconnected") Say("[VPN] Tunnel re-established by OpenConnect (reconnect or rekey).");
+                                else if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; starting stability timer.", Seconds(setupWait));
+                                else Say("[VPN] Routing hook completed; starting stability timer.");
+                                if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
+                                setupWait.Reset();
+                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
+                            } else if (kind == "configuring") {
+                                sawConfiguring = true;
+                                if (!setupWait.IsRunning) {
+                                    setupWait.Start();
+                                    if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
+                                }
+                                connected.Reset();
+                                if (!repeat) Say("[VPN] Configuring routes/DNS{0}", fields.Length == 4 && fields[3].Length != 0 ? ": " + fields[3] : "...");
+                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
+                            } else if (kind == "setup-error") {
+                                setupFailed = true; setupWait.Reset(); connected.Reset();
+                                Say("[ERROR] Network configuration failed: {0}", state.Substring(token.Length + 1));
+                            } else if (kind == "recovering") {
+                                connected.Reset();
+                                if (!outage.IsRunning && everConnected) outage.Start();
+                                if (!repeat) Say("[VPN] Tunnel interrupted; OpenConnect is reconnecting (attempt-reconnect).");
+                            } else if (kind == "disconnecting") {
+                                connected.Reset(); setupWait.Reset();
+                                if (!cleanup.IsRunning) cleanup.Start();
+                                if (!outage.IsRunning && everConnected) outage.Start();
+                                if (!repeat) Say("[VPN] Cleaning up this VPN's network configuration...");
+                            } else if (kind == "disconnected") {
+                                connected.Reset();
+                                if (cleanup.IsRunning) { Say("[VPN] Network cleanup took {0}s.", Seconds(cleanup)); cleanup.Reset(); }
+                                else Say("[VPN] Network configuration removed.");
+                            } else if (kind == "cancelled") {
+                                Say("[VPN] Route/DNS setup skipped because this session is disconnecting.");
+                            }
+                        };
                         try {
                             child.Start(); started = true; job.Assign(child); login.Start();
                             child.BeginOutputReadLine(); child.BeginErrorReadLine();
@@ -172,48 +231,12 @@ namespace NtutVpn {
                                     Console.WriteLine(line); // No raw client output is written to disk.
                                     recent.Enqueue(line); if (recent.Count > 40) recent.Dequeue();
                                 }
-                                string state = ReadShared(stateFile);
-                                if (state != lastState) {
-                                    lastState = state;
-                                    if (state.StartsWith(token + ":connected:", StringComparison.Ordinal) ||
-                                        state.StartsWith(token + ":reconnected:", StringComparison.Ordinal)) {
-                                        bool again = state.StartsWith(token + ":reconnected:", StringComparison.Ordinal);
-                                        everConnected = true; anySessionConnected = true; connected.Restart();
-                                        if (again) Say("[VPN] Tunnel re-established by OpenConnect (reconnect or rekey).");
-                                        else if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; starting stability timer.", Seconds(setupWait));
-                                        else Say("[VPN] Routing hook completed; starting stability timer.");
-                                        if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
-                                        setupWait.Reset();
-                                    } else if (state.StartsWith(token + ":configuring:", StringComparison.Ordinal)) {
-                                        if (!setupWait.IsRunning) {
-                                            setupWait.Start();
-                                            if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
-                                        }
-                                        connected.Reset();
-                                        string[] fields = state.Split(new char[] { ':' }, 4);
-                                        Say("[VPN] Configuring routes/DNS{0}", fields.Length == 4 && fields[3].Length != 0 ? ": " + fields[3] : "...");
-                                    } else if (state.StartsWith(token + ":setup-error:", StringComparison.Ordinal)) {
-                                        setupFailed = true; setupWait.Reset(); connected.Reset();
-                                        Say("[ERROR] Network configuration failed: {0}", state.Substring(token.Length + 1));
-                                    } else if (state.StartsWith(token + ":recovering:", StringComparison.Ordinal)) {
-                                        connected.Reset();
-                                        if (!outage.IsRunning && everConnected) outage.Start();
-                                        Say("[VPN] Tunnel interrupted; OpenConnect is reconnecting (attempt-reconnect).");
-                                    } else if (state.StartsWith(token + ":disconnecting:", StringComparison.Ordinal)) {
-                                        connected.Reset(); setupWait.Reset(); cleanup.Restart();
-                                        if (!outage.IsRunning && everConnected) outage.Start();
-                                        Say("[VPN] Cleaning up this VPN's network configuration...");
-                                    } else if (state.StartsWith(token + ":disconnected:", StringComparison.Ordinal)) {
-                                        connected.Reset();
-                                        if (cleanup.IsRunning) { Say("[VPN] Network cleanup took {0}s.", Seconds(cleanup)); cleanup.Reset(); }
-                                        else Say("[VPN] Network configuration removed.");
-                                    } else if (state.StartsWith(token + ":cancelled:", StringComparison.Ordinal)) {
-                                        Say("[VPN] Route/DNS setup skipped because this session is disconnecting.");
-                                    }
-                                }
+                                handleState(ReadShared(stateFile));
                                 if (connected.IsRunning && connected.Elapsed.TotalSeconds >= StableSeconds && !stable) {
                                     failures = 0; stable = true;
                                     Say("[VPN] Stable for {0} seconds; failure count reset.", StableSeconds);
+                                    // The previous adapter is long gone by now, past the grace time.
+                                    foreach (string message in AdapterLeftovers.Sweep()) Say(message);
                                 }
                                 if (setupWait.IsRunning && setupWait.Elapsed.TotalSeconds >= 120) {
                                     setupFailed = true; setupWait.Reset();
@@ -225,7 +248,13 @@ namespace NtutVpn {
                                 if (exited) {
                                     bool wasStarted = ReadShared(stateFile + ".started").StartsWith(token, StringComparison.Ordinal);
                                     bool cleaned = ReadShared(stateFile + ".cleanup").StartsWith(token, StringComparison.Ordinal);
-                                    if (!wasStarted || cleaned || setupFailed) break;
+                                    if (!wasStarted || cleaned || setupFailed) {
+                                        // route-worker.js reports "disconnected" before it writes
+                                        // .cleanup, so reading the state once more after seeing
+                                        // .cleanup cannot miss that report.
+                                        handleState(ReadShared(stateFile));
+                                        break;
+                                    }
                                     if (!exitWait.IsRunning) exitWait.Start();
                                     if (exitWait.Elapsed.TotalSeconds >= 60) {
                                         Say("[WARNING] Network cleanup did not finish in 60 seconds; inspect routes/DNS."); break;
@@ -262,7 +291,15 @@ namespace NtutVpn {
                                         return child.ExitCode;
                                     }
                                 }
-                                if (IsFatalOutput(recent)) {
+                                // Once OpenConnect has run the connect hook, the password was
+                                // accepted. Later rejections concern the session cookie (after
+                                // it expires, logout.esp answers "Invalid user name"), and a
+                                // fresh login is the right response. If the password itself
+                                // stopped working, the next login fails before connecting and
+                                // stops here then.
+                                bool authenticated = sawConfiguring || everConnected ||
+                                    ReadShared(stateFile + ".started").StartsWith(token, StringComparison.Ordinal);
+                                if (!authenticated && IsFatalOutput(recent)) {
                                     Say("[STOP] Authentication or certificate error; not retrying with the saved password.");
                                     return child.ExitCode != 0 ? child.ExitCode : 1;
                                 }
@@ -273,8 +310,10 @@ namespace NtutVpn {
                                 Say("[WARNING] Unexpected supervisor exit. Stopping its child; network cleanup is unverified.");
                                 child.Kill(); child.WaitForExit();
                             }
+                            if (adapterGuid != null) AdapterLeftovers.MarkEnded(adapterGuid);
                         }
                     }
+                    foreach (string message in AdapterLeftovers.Sweep()) Say(message);
                     if (failures >= MaxFailures) break;
                     int delay = RestartDelay(failures);
                     if (failures == 0) Say("[VPN] Previous session was stable; reconnecting now.");
@@ -307,8 +346,9 @@ namespace NtutVpn {
         }
         public static void Close() { lock (gate) { path = null; user = null; } }
         static readonly Regex[] Secrets = {
-            // name=value pairs whose name suggests a secret (cookies, tokens, keys, passwords, user names).
-            new Regex(@"(?i)\b([\w.-]*(cookie|token|auth|session|sess|pass|pwd|secret|key|sig|user|portal|otp|saml)[\w.-]*)\s*([=:])\s*(""[^""]*""|'[^']*'|[^\s&;,]+)"),
+            // name=value pairs whose name suggests a secret (cookies, tokens, keys, passwords, user names),
+            // including quoted JSON names such as "token": "...".
+            new Regex(@"(?i)\b([\w.-]*(cookie|token|auth|session|sess|pass|pwd|secret|key|sig|user|portal|otp|saml)[\w.-]*)[""']?\s*([=:])\s*(""[^""]*""|'[^']*'|[^\s&;,]+)"),
             // HTTP cookie headers.
             new Regex(@"(?i)\b(set-cookie|cookie|authorization)\s*:.*$"),
             // URL query strings can carry login tokens.
@@ -317,11 +357,20 @@ namespace NtutVpn {
             // so hyphenated names such as NTUT-School-VPN-<id> stay readable.
             new Regex(@"[A-Za-z0-9+/_=]{24,}"),
         };
+        // "Read error on SSL session: The TLS connection ..." is prose, not a secret.
+        // Only a bare "session"/"sess" followed by ": " and a letters-only word is left
+        // as is; quoted values, "=", digits, hyphens and every other name stay masked.
+        static readonly Regex ProseName = new Regex(@"^(?i:sess|session)$");
+        static readonly Regex ProseValue = new Regex(@":\s+[A-Za-z]+$");
+        static string MaskPair(Match m) {
+            if (m.Groups[3].Value == ":" && ProseName.IsMatch(m.Groups[1].Value) && ProseValue.IsMatch(m.Value)) return m.Value;
+            return m.Groups[1].Value + m.Groups[3].Value + "<redacted>";
+        }
         // Redaction for OpenConnect output, which can echo server data.
         public static string Redact(string line, string vpnUser) {
             if (line == null) return "";
             string value = line;
-            value = Secrets[0].Replace(value, "$1$3<redacted>");
+            value = Secrets[0].Replace(value, MaskPair);
             value = Secrets[1].Replace(value, "$1: <redacted>");
             value = Secrets[2].Replace(value, "?<redacted>");
             value = Secrets[3].Replace(value, "<redacted>");
@@ -359,6 +408,155 @@ namespace NtutVpn {
             Write("--- last OpenConnect output (redacted) ---");
             for (int i = start; i < all.Count; i++) Write("  " + Redact(all[i], user));
             Write("--- end ---");
+        }
+    }
+
+    // OpenConnect 9.21 creates its Wintun adapter without a fixed GUID, so each session
+    // gets a new adapter, and when it is removed Windows leaves an empty key under
+    // Tcpip\Parameters\Interfaces (one per reconnect). The GUIDs of this tool's own
+    // adapters are recorded in a private list, and only those keys are deleted: never
+    // before a grace time after the session ended, only while empty, owned by
+    // Administrators, not used by any adapter, and with no IPv6 or NetBT key left for
+    // that GUID. Errors are reported and never interrupt the VPN.
+    public static class AdapterLeftovers {
+        public static string ListPath; // null disables recording and cleanup.
+        // Settable only so the regression test can use a scratch registry tree.
+        public static RegistryKey Root = Registry.LocalMachine;
+        public static string TcpipPath = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+        public static string Tcpip6Path = @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces";
+        public static string NetBTPath = @"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces";
+        public static string AdapterClassPath = @"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+        public static SecurityIdentifier ExpectedOwner = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        public static int GraceSeconds = 15;
+        public static int MaxAgeDays = 7;
+        static readonly Regex Entry = new Regex(@"^(\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}) ([0-9]{1,18}) ([0-9]{1,18})$");
+        sealed class Item { public string Guid; public long Recorded; public long Ended; }
+
+        // Canonical "{XXXXXXXX-...}" form, or null for anything else.
+        public static string Normalize(string id) {
+            Guid value;
+            if (id == null || !Guid.TryParseExact(id.Trim(), "B", out value)) return null;
+            return value.ToString("B").ToUpperInvariant();
+        }
+        static HashSet<string> LiveAdapters() {
+            var live = new HashSet<string>();
+            try {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces()) {
+                    string guid = Normalize(nic.Id);
+                    if (guid != null) live.Add(guid);
+                }
+            } catch (NetworkInformationException) { }
+            return live;
+        }
+        // Records the GUID of this session's adapter; returns it, or null if not found.
+        public static string Record(string interfaceName) {
+            if (ListPath == null) return null;
+            string found = null;
+            try {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                    if (string.Equals(nic.Name, interfaceName, StringComparison.OrdinalIgnoreCase)) { found = Normalize(nic.Id); break; }
+            } catch (Exception) { return null; }
+            if (found == null) return null;
+            string guid = found;
+            try {
+                Update(delegate(List<Item> items) {
+                    foreach (Item item in items) if (item.Guid == guid) return;
+                    items.Add(new Item { Guid = guid, Recorded = DateTime.UtcNow.Ticks });
+                });
+            } catch (Exception) { } // Housekeeping never stops the VPN.
+            return guid;
+        }
+        public static void MarkEnded(string guid) {
+            if (ListPath == null || guid == null) return;
+            try {
+                Update(delegate(List<Item> items) {
+                    foreach (Item item in items) if (item.Guid == guid) item.Ended = DateTime.UtcNow.Ticks;
+                });
+            } catch (Exception) { }
+        }
+        // Deletes the keys that qualify; returns messages for the console and log.
+        public static List<string> Sweep() {
+            var messages = new List<string>();
+            if (ListPath == null) return messages;
+            try {
+                HashSet<string> live = LiveAdapters();
+                long now = DateTime.UtcNow.Ticks;
+                Update(delegate(List<Item> items) {
+                    items.RemoveAll(delegate(Item item) { return Decide(item, live, now, messages); });
+                });
+            } catch (Exception error) {
+                messages.Add("[WARNING] Adapter registry cleanup skipped: " + error.Message);
+            }
+            return messages;
+        }
+        static bool KeyExists(string path) {
+            try { using (RegistryKey key = Root.OpenSubKey(path, false)) return key != null; }
+            catch (SecurityException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+        // Returns true when the entry is finished with (deleted, or not ours to delete).
+        static bool Decide(Item item, HashSet<string> live, long now, List<string> messages) {
+            if (now - item.Recorded > TimeSpan.FromDays(MaxAgeDays).Ticks) return true;
+            if (live.Contains(item.Guid) || KeyExists(AdapterClassPath + "\\" + item.Guid)) return false;
+            if (item.Ended == 0) { item.Ended = now; return false; } // Ended without notice; wait the grace time.
+            // Windows writes the key around the time the adapter is removed; until the
+            // grace time has passed, a missing, non-empty or differently owned key may
+            // still change, so nothing is decided yet.
+            if (now - item.Ended < TimeSpan.FromSeconds(GraceSeconds).Ticks) return false;
+            string label = "TCP/IP registry key of an earlier VPN adapter " + item.Guid;
+            try {
+                using (RegistryKey key = Root.OpenSubKey(TcpipPath + "\\" + item.Guid, false)) {
+                    if (key == null) return true;
+                    if (key.ValueCount != 0 || key.SubKeyCount != 0) {
+                        messages.Add("[VPN] Kept the " + label + ": it is not empty."); return true;
+                    }
+                    var owner = key.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                    if (owner == null || !owner.Equals(ExpectedOwner)) {
+                        messages.Add("[VPN] Kept the " + label + ": unexpected owner " + (owner == null ? "(none)" : owner.Value) + "."); return true;
+                    }
+                }
+                if (KeyExists(Tcpip6Path + "\\" + item.Guid) || KeyExists(NetBTPath + "\\Tcpip_" + item.Guid)) {
+                    messages.Add("[VPN] Kept the " + label + ": IPv6 or NetBT settings for it still exist."); return true;
+                }
+                using (RegistryKey parent = Root.OpenSubKey(TcpipPath, true)) {
+                    if (parent == null) return true;
+                    parent.DeleteSubKey(item.Guid, false); // Not recursive: an empty key only.
+                }
+                messages.Add("[VPN] Removed the empty " + label + ".");
+                return true;
+            } catch (Exception error) {
+                // Housekeeping must never stop the VPN: report, and try again later
+                // until the entry expires.
+                messages.Add("[WARNING] Could not check or remove the " + label + ": " + error.Message);
+                return false;
+            }
+        }
+        // Reads, changes and rewrites the list while holding it exclusively, so two
+        // users' instances or a test never interleave. Failures leave the list as is.
+        static void Update(Action<List<Item>> change) {
+            for (int attempt = 0; attempt < 20; attempt++) {
+                try {
+                    using (var stream = new System.IO.FileStream(ListPath, System.IO.FileMode.OpenOrCreate,
+                        System.IO.FileAccess.ReadWrite, System.IO.FileShare.None)) {
+                        var items = new List<Item>();
+                        string text = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII).ReadToEnd();
+                        foreach (string raw in text.Split('\n')) {
+                            Match m = Entry.Match(raw.Trim());
+                            if (m.Success) items.Add(new Item { Guid = m.Groups[1].Value, Recorded = long.Parse(m.Groups[2].Value), Ended = long.Parse(m.Groups[3].Value) });
+                        }
+                        change(items);
+                        var output = new System.Text.StringBuilder();
+                        foreach (Item item in items) output.Append(item.Guid).Append(' ').Append(item.Recorded).Append(' ').Append(item.Ended).Append("\r\n");
+                        byte[] bytes = System.Text.Encoding.ASCII.GetBytes(output.ToString());
+                        stream.SetLength(0);
+                        stream.Position = 0;
+                        stream.Write(bytes, 0, bytes.Length);
+                    }
+                    return;
+                } catch (System.IO.IOException) { Thread.Sleep(100); }
+                catch (UnauthorizedAccessException) { return; }
+                catch (SecurityException) { return; }
+            }
         }
     }
 

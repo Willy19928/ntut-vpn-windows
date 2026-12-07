@@ -15,6 +15,8 @@ Normal exit removes this invocation's private runtime files in
 next start removes such leftovers once they are unused and older than 10 minutes. TLS verification stays enabled; there is no kill switch.
 Default tunnel is HTTPS/TLS (--no-dtls); -UseEsp restores ESP/UDP.
 A redacted diagnostic log is kept in %LOCALAPPDATA%\NTUT-VPN\logs; -NoLog disables it.
+After a reconnect, the empty TCP/IP registry key Windows leaves for this tool's previous
+Wintun adapter is removed; the adapter GUIDs are listed in %LOCALAPPDATA%\NTUT-VPN\adapters.txt.
 #>
 [CmdletBinding()]
 param(
@@ -199,6 +201,9 @@ __SUPERVISOR_CS__
             Write-Host "診斷紀錄（不含密碼、cookie 與帳號）：$logDir\ntut-vpn.log；加 -NoLog 可關閉。"
         } catch { Write-Warning ('無法建立診斷紀錄，本次不記錄：' + $_.Exception.Message) }
     }
+    # Each session's Wintun adapter gets a new GUID, and Windows leaves an empty TCP/IP
+    # registry key for it after a reconnect. Only GUIDs recorded here are cleaned up.
+    [NtutVpn.AdapterLeftovers]::ListPath = Join-Path $appDir 'adapters.txt'
     $result = [NtutVpn.Supervisor]::Run($exe, (Join-Path $runtimeDir 'hook.js'), (Join-Path $runtimeDir 'vpnc-script-win.js'), (Join-Path $runtimeDir 'state.txt'), $VpnUser, $password, [bool]$UseEsp)
     [NtutVpn.DiagnosticLog]::Write("Supervisor stopped with code $result.")
     Write-Host "VPN 工具已停止（代碼 $result）。"

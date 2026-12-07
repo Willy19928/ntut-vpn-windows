@@ -64,7 +64,7 @@ The console messages are in Traditional Chinese.
 - After a stable session (such as the university's 4-hour disconnect) it logs in again immediately.
 - After a failure it waits 5, 10, 20 and then 30 seconds before retrying; Ctrl+C cancels the wait. A connection that stays up for 60 seconds resets the failure count; 5 failures in a row stop the tool.
 - If the **first** connection fails (for example a wrong password), the tool stops instead of sending the password again and again.
-- Once connected, temporary network, DNS, TLS or adapter errors are retried, but if OpenConnect reports **rejected credentials or a failed server certificate check** the tool stops instead of retrying with the saved password.
+- Once connected, temporary network, DNS, TLS or adapter errors are retried, but if OpenConnect reports **rejected credentials or a failed server certificate check** the tool stops instead of retrying with the saved password. The `Invalid user name` reported when the server ends a connected session because its cookie expired does not count as a credential error.
 - Messages carry the date and time and show how long login and adapter creation, route setup and cleanup took, and how long the tunnel was down.
 - To be able to log in again, the password stays in memory as a `SecureString` while the tool runs. It is decoded only briefly when handed to OpenConnect and cleared right away, released when the tool exits, and never written to disk.
 
@@ -77,7 +77,7 @@ If you do need ESP/UDP (for example for bulk transfers), `-UseEsp` restores the 
 ## What it changes
 
 - While connected, it sets the VPN adapter's IP, routes and DNS as pushed by the university server, and removes them on a normal Ctrl+C disconnect.
-- Each start creates a Wintun adapter named `NTUT-School-VPN-<random>`, released after disconnecting.
+- Each start creates a Wintun adapter named `NTUT-School-VPN-<random>`, released after disconnecting. The empty registry key Windows leaves for a removed adapter (`Tcpip\Parameters\Interfaces`) is deleted by the tool, using the GUIDs it records in `%LOCALAPPDATA%\NTUT-VPN\adapters.txt`.
 - While running, it unpacks OpenConnect and keeps connection state in `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>\`, a folder only the current user, SYSTEM and Administrators can access. A normal exit deletes it. It is not in `%TEMP%` because Windows' automatic temp cleanup could delete the files of a session running for days. Closing the window forcibly or a power loss can leave it behind; the next start removes leftover folders that are older than 10 minutes and not in use (including `%TEMP%\NTUT-VPN-<GUID>` folders from earlier versions).
 - The diagnostic log is `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log`, with the same folder permissions. Past 256 KB it is renamed to `ntut-vpn.log.1`, so at most these two files are kept. See [SECURITY.md](SECURITY.md) for what is recorded. With `-NoLog` nothing is created or written.
 

@@ -1,6 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
-Regression test for the 1.2.7 route-script trimming. Runs the real
+Regression test for the 1.2.7 route-script trimming and the 1.2.8 disconnect
+command (store=active). Runs the real
 vpnc-script-win.js with ComSpec pointing at a fake command runner that only
 records each command (and prints a fake route table), so nothing touches the
 real network configuration. Checks the exact commands for the NTUT case and
@@ -103,7 +104,7 @@ try {
 
     # 6. Disconnect removes the gateway route and address.
     $r = Invoke-RouteScript 'disc' @{ reason = 'disconnect' }
-    Check 'disconnect cleans up with 2 commands' ((($r.Commands -join '|') -eq 'route delete 203.0.113.5 mask 255.255.255.255|netsh interface ipv4 delete address 42 10.0.0.2 gateway=all') -and ($r.Exit -eq 0))
+    Check 'disconnect cleans up with 2 commands, active store only (1.2.8)' ((($r.Commands -join '|') -eq 'route delete 203.0.113.5 mask 255.255.255.255|netsh interface ipv4 delete address 42 10.0.0.2 gateway=all store=active') -and ($r.Exit -eq 0))
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

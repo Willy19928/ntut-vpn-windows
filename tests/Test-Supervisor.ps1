@@ -1,9 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
-Regression tests for 1.2.7: reconnect policy, OpenConnect arguments, the console
-input flush before the error pause, and the redacted diagnostic log.
+Regression tests for 1.2.7 and 1.2.8: reconnect policy, OpenConnect arguments, state
+reporting, the console input flush before the error pause, the redacted diagnostic log,
+and the cleanup of empty TCP/IP registry keys left by earlier adapters.
 OpenConnect is replaced by a small fake program; nothing connects, elevates, or
-changes network settings. Everything is created in a temporary folder and removed.
+changes network settings. Registry checks use a scratch tree under HKCU, never HKLM.
+Everything is created in a temporary folder or that scratch tree and removed.
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -25,11 +27,46 @@ static class FakeOpenConnect {
         File.WriteAllText(counter, (n + 1).ToString());
         string[] steps = File.ReadAllLines(plan);
         if (n >= steps.Length) return 99;
-        string[] f = steps[n].Split(new char[] { '|' }, 3);
+        string[] f = steps[n].Split(new char[] { '|' }, 4);
+        string state = Environment.GetEnvironmentVariable("NTUT_STATE_FILE");
+        string token = Environment.GetEnvironmentVariable("NTUT_EVENT_TOKEN");
+        // connect|ms|exit: connects, stays up ms, exits.
         if (f[0] == "connect") {
-            File.WriteAllText(Environment.GetEnvironmentVariable("NTUT_STATE_FILE"),
-                Environment.GetEnvironmentVariable("NTUT_EVENT_TOKEN") + ":connected:0:");
+            File.WriteAllText(state, token + ":connected:0:");
             Thread.Sleep(int.Parse(f[1]));
+            return int.Parse(f[2]);
+        }
+        // connectfail|ms|exit|line~line: connects, then the server ends the session.
+        if (f[0] == "connectfail") {
+            File.WriteAllText(state, token + ":connected:0:");
+            Thread.Sleep(int.Parse(f[1]));
+            foreach (string line in f[3].Split('~')) Console.Error.WriteLine(line);
+            return int.Parse(f[2]);
+        }
+        // startedfail|exit|line~line: dropped while routes are still being configured.
+        if (f[0] == "startedfail") {
+            File.WriteAllText(state + ".started", token);
+            File.WriteAllText(state, token + ":configuring:1");
+            Thread.Sleep(300);
+            foreach (string line in f[2].Split('~')) Console.Error.WriteLine(line);
+            File.WriteAllText(state + ".cleanup", token + ":0");
+            return int.Parse(f[1]);
+        }
+        // phases|ms|exit: the reports of hook.js and route-worker.js through a whole session.
+        if (f[0] == "phases") {
+            File.WriteAllText(state + ".started", token);
+            File.WriteAllText(state, token + ":configuring:1");      // hook.js
+            Thread.Sleep(400);
+            File.WriteAllText(state, token + ":configuring:2:");     // route-worker.js
+            Thread.Sleep(400);
+            File.WriteAllText(state, token + ":connected:3:");
+            Thread.Sleep(int.Parse(f[1]));
+            File.WriteAllText(state, token + ":disconnecting:4");    // hook.js
+            Thread.Sleep(400);
+            File.WriteAllText(state, token + ":disconnecting:5:");   // route-worker.js
+            Thread.Sleep(1000);
+            File.WriteAllText(state, token + ":disconnected:6:0");
+            File.WriteAllText(state + ".cleanup", token + ":0");
             return int.Parse(f[2]);
         }
         Console.Error.WriteLine(f[2]);
@@ -82,6 +119,31 @@ try {
     $r = Invoke-Plan 'unstable' @('connect|200|0', 'connect|200|0', 'fail|1|Invalid username or password')
     Check 'a session shorter than the stability time counts as a failure and retries' ($r[1] -eq 3)
 
+    # 1.2.8: after the connect hook the password was accepted, so the cookie-expiry
+    # output (logout.esp answers "Invalid user name") must not stop retries.
+    $cookieExpiry = 'Invalid authentication cookie~Cookie is no longer valid, ending session~POST https://vpn.ntut.edu.tw/ssl-vpn/logout.esp~Invalid user name~Logout failed.~Cookie was rejected by server; exiting.'
+    $r = Invoke-Plan 'cookie' @("connectfail|300|2|$cookieExpiry", 'fail|1|Invalid username or password')
+    Check 'cookie expiry soon after connecting is retried, not treated as a wrong password' (($r[0] -eq 1) -and ($r[1] -eq 2))
+    $r = Invoke-Plan 'route-setup' @('connect|2500|0', "startedfail|2|$cookieExpiry", 'fail|1|Invalid username or password')
+    Check 'a drop during route setup (after the connect hook) is retried' (($r[0] -eq 1) -and ($r[1] -eq 3))
+
+    # 1.2.8: hook.js and route-worker.js both report each phase; shown once, timed from the first.
+    $phaseLogDir = Join-Path $work 'phase-logs'
+    $null = New-Item -ItemType Directory -Path $phaseLogDir
+    [NtutVpn.DiagnosticLog]::Open($phaseLogDir, 'test.user')
+    $r = Invoke-Plan 'phases' @('phases|1500|0', 'fail|1|Invalid username or password')
+    [NtutVpn.DiagnosticLog]::Close()
+    $phaseLog = [IO.File]::ReadAllText((Join-Path $phaseLogDir 'ntut-vpn.log'))
+    Check 'repeated phase reports are shown once' ((([regex]::Matches($phaseLog, 'Configuring routes/DNS')).Count -eq 1) -and (([regex]::Matches($phaseLog, 'Cleaning up this VPN')).Count -eq 1))
+    $cleanupTime = [regex]::Match($phaseLog, 'Network cleanup took ([0-9.]+)s')
+    Check 'network cleanup is reported and timed from the first disconnect report' ($cleanupTime.Success -and ([double]$cleanupTime.Groups[1].Value -ge 1.2))
+    $worker = [IO.File]::ReadAllText((Join-Path $src 'route-worker.js'))
+    $disconnectPath = $worker.Substring($worker.IndexOf('if (reason == "disconnect") {'))
+    Check 'route-worker reports and releases its lock before writing .cleanup' (
+        ($disconnectPath.IndexOf('report("disconnected"') -lt $disconnectPath.IndexOf('releaseLock();')) -and
+        ($disconnectPath.IndexOf('releaseLock();') -lt $disconnectPath.IndexOf('.cleanup"')) -and
+        ($worker -match 'function releaseLock\(\) \{\s+if \(!acquired\) return;\s+acquired = false;'))
+
     # 2. Restart delay and the failure classifier.
     [NtutVpn.Supervisor]::RetryDelays = [int[]]@(5, 10, 20, 30)
     Check 'a stable session reconnects without waiting' ([NtutVpn.Supervisor]::RestartDelay(0) -eq 0)
@@ -111,11 +173,19 @@ try {
     $samples = @{
         'Set-Cookie: SESSION=abc123' = 'abc123'
         'POST https://vpn.ntut.edu.tw/ssl-vpn/login.esp?user=s1&prelogin-cookie=zz9' = 'zz9'
-        'portal-userauthcookie: QWxhZGRpbjpvcGVuIHNlc2FtZQ' = 'QWxhZGRpbjpvcGVuIHNlc2FtZQ'
+        'portal-userauthcookie: TEST-ONLY-not-a-real-cookie-0000000000' = 'TEST-ONLY-not-a-real-cookie-0000000000'
         'token="secret value"' = 'secret value'
+        'portal-userauthcookie: abc-123' = 'abc-123'
+        '{"token": "abc"}' = 'abc'
+        'Cookie: a=1' = 'a=1'
+        'session=abcd' = 'abcd'
+        'session: "abc"' = 'abc'
+        'session: 1234-abcd' = '1234-abcd'
     }
     $leaks = @($samples.Keys | Where-Object { [NtutVpn.DiagnosticLog]::Redact($_, 's1').Contains($samples[$_]) })
     Check 'redaction masks cookies, query strings, tokens and quoted secrets' ($leaks.Count -eq 0)
+    $prose = 'Read error on SSL session: The TLS connection was non-properly terminated.'
+    Check 'redaction leaves "SSL session: The ..." readable' ([NtutVpn.DiagnosticLog]::Redact($prose, 's1') -eq $prose)
     Check 'redaction keeps ordinary diagnostics readable' ([NtutVpn.DiagnosticLog]::Redact('Failed to open HTTPS connection to vpn.ntut.edu.tw', 's1') -eq 'Failed to open HTTPS connection to vpn.ntut.edu.tw')
     Check "the tool's own status messages are logged unmasked" ($log -match 'connected this session: (True|False)\.')
     Check 'adapter names stay readable' ([NtutVpn.DiagnosticLog]::Redact('Using Wintun device NTUT-School-VPN-563a32b5455c', 'u') -eq 'Using Wintun device NTUT-School-VPN-563a32b5455c')
@@ -163,6 +233,70 @@ try {
     [NtutVpn.DiagnosticLog]::Close()
     $sizes = @('ntut-vpn.log', 'ntut-vpn.log.1') | ForEach-Object { (Get-Item (Join-Path $rotateDir $_)).Length }
     Check 'log rotates at the size limit and keeps one old file' (($sizes[0] -le 1200) -and ($sizes[1] -le 1200) -and @(Get-ChildItem $rotateDir).Count -eq 2)
+
+    # 1.2.8: empty TCP/IP keys of this tool's earlier adapters. A scratch HKCU tree
+    # stands in for HKLM; GUIDs are random and match no real adapter.
+    $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+    $script:regBase = 'Software\NTUT-VPN-Test-' + [guid]::NewGuid().ToString('N')
+    foreach ($part in 'Tcpip', 'Tcpip6', 'NetBT', 'Class') { $hkcu.CreateSubKey("$regBase\$part").Dispose() }
+    $probe = $hkcu.CreateSubKey("$regBase\probe")
+    $owner = $probe.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier])
+    $probe.Dispose()
+    [NtutVpn.AdapterLeftovers]::Root = $hkcu
+    [NtutVpn.AdapterLeftovers]::TcpipPath = "$regBase\Tcpip"
+    [NtutVpn.AdapterLeftovers]::Tcpip6Path = "$regBase\Tcpip6"
+    [NtutVpn.AdapterLeftovers]::NetBTPath = "$regBase\NetBT"
+    [NtutVpn.AdapterLeftovers]::AdapterClassPath = "$regBase\Class"
+    [NtutVpn.AdapterLeftovers]::ExpectedOwner = $owner # Production keeps BUILTIN\Administrators (S-1-5-32-544).
+    $list = Join-Path $work 'adapters.txt'
+    [NtutVpn.AdapterLeftovers]::ListPath = $list
+    $now = [DateTime]::UtcNow.Ticks
+    $minute = [TimeSpan]::FromMinutes(1).Ticks
+    $g = @{}
+    foreach ($name in 'empty', 'value', 'sub', 'present', 'missing', 'recent', 'unended', 'ipv6', 'netbt', 'expired') { $g[$name] = [guid]::NewGuid().ToString('B').ToUpperInvariant() }
+    function New-Interface([string]$guid) { $hkcu.CreateSubKey("$regBase\Tcpip\$guid").Dispose() }
+    function Test-Interface([string]$guid) { $k = $hkcu.OpenSubKey("$regBase\Tcpip\$guid"); if ($k) { $k.Dispose(); $true } else { $false } }
+    foreach ($name in 'empty', 'value', 'sub', 'present', 'recent', 'unended', 'ipv6', 'netbt', 'expired') { New-Interface $g[$name] }
+    $k = $hkcu.OpenSubKey("$regBase\Tcpip\$($g.value)", $true); $k.SetValue('EnableDHCP', 0); $k.Dispose()
+    $hkcu.CreateSubKey("$regBase\Tcpip\$($g.sub)\child").Dispose()
+    $hkcu.CreateSubKey("$regBase\Class\$($g.present)").Dispose()
+    $hkcu.CreateSubKey("$regBase\Tcpip6\$($g.ipv6)").Dispose()
+    $hkcu.CreateSubKey("$regBase\NetBT\Tcpip_$($g.netbt)").Dispose()
+    $ended = $now - $minute
+    $lines = @(
+        "$($g.empty) $($now - 2 * $minute) $ended", "$($g.value) $ended $ended", "$($g.sub) $ended $ended",
+        "$($g.present) $ended $ended", "$($g.missing) $ended $ended", "$($g.recent) $now $now",
+        "$($g.unended) $ended 0", "$($g.ipv6) $ended $ended", "$($g.netbt) $ended $ended",
+        "$($g.expired) $($now - [TimeSpan]::FromDays(8).Ticks) $ended",
+        'garbage line', '{not-a-guid} 1 2', "$($g.empty.ToLowerInvariant()) 1 2")
+    [IO.File]::WriteAllLines($list, [string[]]$lines)
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    $left = [IO.File]::ReadAllText($list)
+    Check 'an empty key of an ended adapter is removed and dropped from the list' (!(Test-Interface $g.empty) -and ($left -notmatch [regex]::Escape($g.empty)) -and ($messages -match 'Removed the empty'))
+    Check 'keys with values or subkeys are kept' ((Test-Interface $g.value) -and (Test-Interface $g.sub) -and ($left -notmatch [regex]::Escape($g.value)))
+    Check 'a GUID still used by an adapter is kept and stays listed' ((Test-Interface $g.present) -and ($left -match [regex]::Escape($g.present)))
+    Check 'a key that is already gone is dropped from the list' ($left -notmatch [regex]::Escape($g.missing))
+    Check 'within 15 seconds of the session end nothing is decided' ((Test-Interface $g.recent) -and ($left -match [regex]::Escape($g.recent)))
+    Check 'an entry with no end time waits for the grace time' ((Test-Interface $g.unended) -and ($left -match ([regex]::Escape($g.unended) + ' [0-9]+ [1-9][0-9]*')))
+    Check 'a key with IPv6 or NetBT settings left is kept' ((Test-Interface $g.ipv6) -and (Test-Interface $g.netbt))
+    Check 'entries older than 7 days are dropped without touching the key' ((Test-Interface $g.expired) -and ($left -notmatch [regex]::Escape($g.expired)))
+    Check 'malformed list lines are ignored and dropped' (($left -notmatch 'garbage') -and ($left -notmatch 'not-a-guid') -and ($left -cnotmatch [regex]::Escape($g.empty.ToLowerInvariant())))
+    $other = [guid]::NewGuid().ToString('B').ToUpperInvariant()
+    New-Interface $other
+    [IO.File]::WriteAllLines($list, [string[]]@("$other $ended $ended"))
+    [NtutVpn.AdapterLeftovers]::ExpectedOwner = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    Check 'a key with another owner is kept' ((Test-Interface $other) -and ($messages -match 'unexpected owner'))
+    $mark = [guid]::NewGuid().ToString('B').ToUpperInvariant()
+    [IO.File]::WriteAllLines($list, [string[]]@("$mark $now 0"))
+    [NtutVpn.AdapterLeftovers]::MarkEnded($mark)
+    Check 'the session end is recorded' ([IO.File]::ReadAllText($list) -match ([regex]::Escape($mark) + ' [0-9]+ [1-9][0-9]*'))
+    Check 'an adapter name that does not exist records nothing' (($null -eq [NtutVpn.AdapterLeftovers]::Record('NTUT-School-VPN-000000000000')) -and ([IO.File]::ReadAllText($list) -notmatch '\r\n.+'))
+    [NtutVpn.AdapterLeftovers]::ListPath = $null
+    $deleteCall = [regex]::Match([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')), 'parent\.DeleteSubKey\(item\.Guid, false\)')
+    Check 'deletion is non-recursive and production expects Administrators as owner' ($deleteCall.Success -and
+        ([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')) -match 'ExpectedOwner = new SecurityIdentifier\(WellKnownSidType\.BuiltinAdministratorsSid, null\)'))
+    Check 'the tool records adapter GUIDs in %LOCALAPPDATA%\NTUT-VPN\adapters.txt' ($mainScript -match "AdapterLeftovers\]::ListPath = Join-Path \`$appDir 'adapters\.txt'")
 
     # 5. Error pause: an Enter typed earlier must not close the window. Runs the real
     #    functions from NTUT-VPN.ps1 in a separate hidden console.
@@ -219,6 +353,7 @@ Stop-WithVisibleError 'test error'
     Check 'Quick Edit can be turned off and restored' ($values['quickEditOff'] -eq 'True')
     Check 'error pause ignores earlier Enter presses and waits for a new key' ([int]$values['waitedMs'] -ge 1400)
 } finally {
+    if ($script:regBase) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($script:regBase, $false) }
     Remove-Item Env:\FAKE_PLAN -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
