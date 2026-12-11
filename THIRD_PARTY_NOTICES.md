@@ -32,7 +32,7 @@ Source code for the OpenConnect build is available from the v9.21 tag of the Ope
 
 ## vpnc-script-win.js
 
-`src/vpnc-script-win.js` is the Windows routing script from [vpnc-scripts](https://gitlab.com/openconnect/vpnc-scripts) as shipped with OpenConnect v9.21, licensed under GPL-2.0-or-later. This project modifies it to accept a failed `route add` only when an identical route already exists, and to record the first routing error in temporary diagnostic files. The modified file is distributed under the same license; the changes are also shown in `src/route-helpers.js`.
+`src/vpnc-script-win.js` is the Windows routing script from [vpnc-scripts](https://gitlab.com/openconnect/vpnc-scripts) as shipped with OpenConnect v9.21, licensed under GPL-2.0-or-later. This project modifies it to accept a failed `route add` only when an identical route already exists, to record the first routing error in temporary diagnostic files, to use the lowest-metric default gateway, and to remove an earlier route to the VPN gateway before adding it. The modified file is distributed under the same license; the changes are also shown in `src/route-helpers.js`.
 
 ## PS2EXE
 

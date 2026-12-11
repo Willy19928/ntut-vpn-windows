@@ -56,12 +56,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 | 層級 | 行為 |
 |---|---|
-| OpenConnect | `--reconnect-timeout=300`，通道短暫中斷時自行重連，最多嘗試 5 分鐘 |
+| OpenConnect | `--reconnect-timeout=300`，通道短暫中斷時自行重連 |
 | 外層監控程式 | OpenConnect 結束後，若這次曾經連線成功，就用同一組帳密重新登入 |
 
 - 上一輪連線穩定（例如學校每 4 小時的強制斷線）時立即重新登入，不再等待。
 - 連線失敗時依序等待 5、10、20、30 秒再試，等待期間可按 Ctrl+C 取消。連線維持 60 秒以上就把失敗次數歸零；連續失敗 5 次則停止。
 - **第一次連線就失敗**（例如密碼錯誤）時直接停止，不會反覆送出密碼。
+- OpenConnect 自行重連 120 秒仍未完成，或 Wintun 介面停止運作時，會結束 OpenConnect 重新登入，計為一次失敗。
 - 曾經連上之後，網路、DNS、TLS 或建立介面的暫時性錯誤會重試；但 OpenConnect 回報**帳密被拒或伺服器憑證驗證失敗**時立即停止，不會用存著的密碼一再嘗試。連上之後因 cookie 失效被結束時回報的 `Invalid user name` 不算帳密錯誤。
 - 畫面訊息帶日期時間，並顯示登入與建立介面、路由設定、斷線清理各花幾秒，以及通道中斷了多久。
 - 為了能重新登入，密碼在程式執行期間以 `SecureString` 留在記憶體中，傳給 OpenConnect 時才短暫解開並立即清除；程式結束後釋放，不會寫入磁碟。
@@ -74,7 +75,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 ## 會修改什麼
 
-- 連線時依學校伺服器下發的設定，替 VPN 介面設定 IP、路由與 DNS；按 Ctrl+C 正常斷線時移除。
+- 連線時依學校伺服器下發的設定，替 VPN 介面設定 IP、路由與 DNS；按 Ctrl+C 正常斷線時移除。連線前會先刪除先前留下、通往 VPN 伺服器的路由。
 - 每次啟動會建立名稱為 `NTUT-School-VPN-<隨機碼>` 的 Wintun 介面，斷線後釋放。介面移除後 Windows 留下的空登錄機碼（`Tcpip\Parameters\Interfaces`），本工具會依 `%LOCALAPPDATA%\NTUT-VPN\adapters.txt` 記下的 GUID 刪除。
 - 執行期間在 `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>\` 放置解開的 OpenConnect 檔案與連線狀態檔，資料夾只有目前使用者、SYSTEM 與 Administrators 可存取；正常結束時刪除。不放在 `%TEMP%`，是因為 Windows 自動清理暫存檔可能刪掉連續執行多天的程式檔。強制關閉視窗或斷電可能留下這個資料夾，下次啟動時會自動清除超過 10 分鐘且沒有在使用的殘留資料夾（也包含舊版留在 `%TEMP%\NTUT-VPN-<GUID>` 的）。
 - 診斷紀錄寫在 `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log`，資料夾權限同上；超過 256 KB 時改名為 `ntut-vpn.log.1`，最多保留這兩份。內容見 [SECURITY.md](SECURITY.md)。加 `-NoLog` 則不建立也不寫入。
@@ -157,7 +158,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-RouteScript
 | `src/NTUT-VPN.ps1` | 主程式範本：權限、解壓、帳密輸入、清理 |
 | `src/supervisor.cs` | 啟動 OpenConnect、判斷連線狀態與自動重連的 C# 監控程式 |
 | `src/hook.js`、`src/route-worker.js` | OpenConnect 回呼與背景路由設定，避開 OpenConnect 回呼 10 秒逾時 |
-| `src/vpnc-script-win.js` | 修改過的 vpnc-script（UTF-16LE），加入既有路由核對與錯誤診斷，並略過不需要的查詢與清除指令 |
+| `src/vpnc-script-win.js` | 修改過的 vpnc-script（UTF-16LE），加入既有路由核對、錯誤診斷與依 metric 選預設閘道，並略過不需要的查詢與清除指令 |
 | `src/route-helpers.js` | 上述修改的獨立副本，方便閱讀 |
 | `vendor/openconnect-9.21/` | 官方 OpenConnect v9.21 Windows CI 產物中的執行檔與 DLL，未修改 |
 | `assets/NTUT-VPN.ico` | EXE 圖示，由 `scripts/make-icon.ps1` 產生 |

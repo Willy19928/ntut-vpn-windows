@@ -26,8 +26,14 @@ function Start-Script([string]$file, [string]$reason, [string]$token, [string]$s
     [Diagnostics.Process]::Start($info)
 }
 function New-Token { [guid]::NewGuid().ToString('N') }
-$suffixes = @('.started', '.cancel', '.ready', '.cleanup', '.recovering', '.error', '.command')
+$suffixes = @('.hook', '.started', '.cancel', '.ready', '.cleanup', '.recovering', '.error', '.command')
 try {
+    Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')))
+    # Kinds of this session's complete events in a log, as the supervisor reads them.
+    function Get-Kinds([string]$path, [string]$token) { (@([NtutVpn.Supervisor]::ReadEvents($path, $token) | ForEach-Object { $_[1] })) -join ',' }
+    function Get-Detail([string]$path, [string]$token, [string]$kind) {
+        foreach ($e in [NtutVpn.Supervisor]::ReadEvents($path, $token)) { if ($e[1] -eq $kind) { return [NtutVpn.Supervisor]::EventDetail($e) } }
+    }
     $state = Join-Path $work 'state.txt'
     $route = Join-Path $work 'route-ok.js'
     [IO.File]::WriteAllText($route, 'WScript.Quit(0);')
@@ -49,15 +55,16 @@ try {
     [IO.File]::WriteAllText($state + '.cancel', $old)
     $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $state $route
     $p.WaitForExit()
-    Check 'stale cancel marker is ignored; setup runs' ([IO.File]::ReadAllText($state).StartsWith("${new}:connected:"))
-    Check 'ready marker carries this session token' ([IO.File]::ReadAllText($state + '.ready') -eq $new)
+    Check 'stale cancel marker is ignored; setup runs' ((Get-Kinds $state $new) -eq 'configuring,connected')
+    # 1.2.9: the old line test 1 could not delete has no newline; ours must not join it.
+    Check 'events start a new line after a leftover partial line; no .ready marker' (
+        [IO.File]::ReadAllText($state).StartsWith("${old}:disconnected:0:0`n${new}:configuring:") -and !(Test-Path ($state + '.ready')))
 
     # 3. This session's own cancel marker still cancels setup.
-    Remove-Item ($state + '.ready')
     [IO.File]::WriteAllText($state + '.cancel', $new)
     $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $state $route
     $p.WaitForExit()
-    Check 'own cancel marker still cancels setup' ([IO.File]::ReadAllText($state).StartsWith("${new}:cancelled:"))
+    Check 'own cancel marker still cancels setup' ((Get-Kinds $state $new) -eq 'configuring,connected,cancelled')
 
     # 4. Disconnect writes a token-tagged cleanup marker.
     $p = Start-Script (Join-Path $src 'route-worker.js') 'disconnect' $new $state $route
@@ -65,9 +72,10 @@ try {
     Check 'cleanup marker carries this session token' ([IO.File]::ReadAllText($state + '.cleanup') -eq "${new}:0")
 
     # 5. Supervisor reads never block deletion, and it clears leftovers itself.
-    if (!('NtutVpn.Supervisor' -as [type])) { Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs'))) }
-    Check 'supervisor reads the state file' ([NtutVpn.Supervisor]::ReadShared($state).StartsWith("${new}:"))
-    Check 'supervisor read of a missing file is empty' ([NtutVpn.Supervisor]::ReadShared($state + '.missing') -eq '')
+    [IO.File]::AppendAllText($state, "`n${new}:connected:9:")
+    Check 'supervisor reads only complete lines of this session' ((Get-Kinds $state $new) -eq 'configuring,connected,cancelled,disconnecting,disconnected')
+    Check 'supervisor read of a missing file is empty' (([NtutVpn.Supervisor]::ReadShared($state + '.missing') -eq '') -and
+        ([NtutVpn.Supervisor]::ReadEvents($state + '.missing', $new).Count -eq 0))
     $shared = New-Object IO.FileStream($state, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     try {
         $p = Start-Script (Join-Path $src 'hook.js') 'pre-init' (New-Token) $state $route
@@ -77,7 +85,49 @@ try {
     foreach ($s in @('') + $suffixes) { [IO.File]::WriteAllText($state + $s, $old) }
     [NtutVpn.Supervisor]::ClearSessionFiles($state)
     Check 'supervisor clears leftover session files' (@(@('') + $suffixes | Where-Object { Test-Path ($state + $_) }).Count -eq 0)
+
+    # 6. 1.2.9: hook.js keeps its own log, so a reconnect is never overwritten by the worker.
+    $hookState = Join-Path $work 'hook-state.txt'
+    foreach ($reason in 'attempt-reconnect', 'reconnect') {
+        $p = Start-Script (Join-Path $src 'hook.js') $reason $new $hookState $route
+        $p.WaitForExit()
+    }
+    Check 'hook appends recovering and reconnected to its own log, with no marker files' (
+        (Get-Kinds ($hookState + '.hook') $new) -eq 'recovering,reconnected' -and !(Test-Path $hookState) -and !(Test-Path ($hookState + '.recovering')))
+
+    # A locked 1.2.8 state file (UTF-16 with BOM) must not hide the new ASCII lines.
+    $wideState = Join-Path $work 'wide-state.txt'
+    [IO.File]::WriteAllText($wideState, "${old}:connected:1:", [Text.Encoding]::Unicode)
+    $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $wideState $route
+    $p.WaitForExit()
+    Check 'events appended to a 1.2.8 UTF-16 leftover are still read' ((Get-Kinds $wideState $new) -eq 'configuring,connected')
+
+    # Multi-line, non-ASCII error details stay on one line; a lone surrogate cannot break it.
+    $failRoute = Join-Path $work 'route-fail.js'
+    [IO.File]::WriteAllText($failRoute, @'
+var env = new ActiveXObject("WScript.Shell").Environment("Process");
+if (env("reason") != "connect") WScript.Quit(0);
+var text = "\u547d\u4ee4\u5931\u6557";
+if (env("FAKE_ERROR") == "cut") { while (text.length < 2399) text += "a"; text += "\ud83d\ude00"; }
+else text = "x\ud800y" + text;
+var f = new ActiveXObject("Scripting.FileSystemObject").CreateTextFile(env("NTUT_STATE_FILE") + ".error", true, true);
+f.Write(text); f.Close();
+WScript.Quit(1);
+'@)
+    $cutState = Join-Path $work 'cut-state.txt'
+    $env:FAKE_ERROR = 'cut'
+    $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $cutState $failRoute
+    $p.WaitForExit()
+    $detail = Get-Detail $cutState $new 'setup-error'
+    Check 'setup error detail keeps text and line breaks, without half a surrogate pair' (
+        $detail -and $detail.StartsWith("route exit=1; cleanup exit=0`r`n" + [char]0x547d) -and $detail.EndsWith('aaaa') -and $detail.IndexOf('?') -lt 0)
+    $loneState = Join-Path $work 'lone-state.txt'
+    $env:FAKE_ERROR = 'lone'
+    $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $loneState $failRoute
+    $p.WaitForExit()
+    Check 'a detail encodeURIComponent rejects falls back to "?" for non-ASCII' ((Get-Detail $loneState $new 'setup-error') -match "`r`nx\?y\?{4}$")
 } finally {
+    Remove-Item Env:\FAKE_ERROR -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($failed) { Write-Host "$failed check(s) failed."; exit 1 }

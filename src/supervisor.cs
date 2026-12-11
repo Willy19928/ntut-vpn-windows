@@ -41,7 +41,72 @@ namespace NtutVpn {
             } catch (System.IO.IOException) { return ""; }
             catch (UnauthorizedAccessException) { return ""; }
         }
-        static readonly string[] SessionSuffixes = { "", ".started", ".cancel", ".ready", ".cleanup", ".recovering", ".error", ".command" };
+        // Events of one session from an append-only log (state.txt from route-worker.js,
+        // state.txt.hook from hook.js): one "token:kind:time:detail" line each. Only
+        // complete lines with this token count, so a partial line still being written,
+        // an earlier session's lines or a 1.2.8 UTF-16 leftover the hook could not delete
+        // are skipped. Read as single bytes: the lines are ASCII whatever came before them.
+        public static List<string[]> ReadEvents(string path, string token) {
+            var events = new List<string[]>();
+            string text;
+            try {
+                using (var stream = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                    System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                using (var buffer = new System.IO.MemoryStream()) {
+                    stream.CopyTo(buffer);
+                    text = System.Text.Encoding.GetEncoding(28591).GetString(buffer.ToArray());
+                }
+            } catch (System.IO.IOException) { return events; }
+            catch (UnauthorizedAccessException) { return events; }
+            int end = text.LastIndexOf('\n');
+            if (end < 0) return events;
+            foreach (string line in text.Substring(0, end).Split('\n')) {
+                if (line.StartsWith(token + ":", StringComparison.Ordinal))
+                    events.Add(line.TrimEnd('\r').Split(new char[] { ':' }, 4));
+            }
+            return events;
+        }
+        public static string EventDetail(string[] fields) {
+            if (fields.Length < 4) return "";
+            try { return Uri.UnescapeDataString(fields[3]); }
+            catch (Exception) { return fields[3]; }
+        }
+        static long EventTime(string[] fields) {
+            long time;
+            return fields.Length > 2 && long.TryParse(fields[2], out time) ? time : 0;
+        }
+        static int EventStage(string[] fields) {
+            switch (fields.Length > 1 ? fields[1] : "") {
+                case "configuring": return 0;
+                case "connected": case "setup-error": case "cancelled": return 1;
+                case "recovering": return 2;
+                case "reconnected": return 3;
+                case "disconnecting": return 4;
+                case "disconnected": return 5;
+                default: return 6;
+            }
+        }
+        // Interleave the new events of both logs by time, keeping each log's own order;
+        // equal times go by session stage. This only orders the events of one poll (the
+        // time is taken before a writer's retries), so the supervisor's flags, not this
+        // order, are what keep a late event harmless.
+        public static List<string[]> MergeEvents(List<string[]> route, List<string[]> hook) {
+            var merged = new List<string[]>();
+            int r = 0, h = 0;
+            while (r < route.Count || h < hook.Count) {
+                bool takeRoute;
+                if (h >= hook.Count) takeRoute = true;
+                else if (r >= route.Count) takeRoute = false;
+                else {
+                    long tr = EventTime(route[r]), th = EventTime(hook[h]);
+                    takeRoute = tr != th ? tr < th : EventStage(route[r]) <= EventStage(hook[h]);
+                }
+                merged.Add(takeRoute ? route[r++] : hook[h++]);
+            }
+            return merged;
+        }
+        // .ready and .recovering are only removed as 1.2.8 leftovers.
+        static readonly string[] SessionSuffixes = { "", ".hook", ".started", ".cancel", ".ready", ".cleanup", ".recovering", ".error", ".command" };
         // Remove the previous session's files before starting the next one. Markers are
         // also token-checked, so a file that cannot be removed is still never trusted.
         public static void ClearSessionFiles(string stateFile) {
@@ -59,6 +124,13 @@ namespace NtutVpn {
         public static int MaxFailures = 5;
         public static int[] RetryDelays = { 5, 10, 20, 30 };
         public static int StableSeconds = 60;
+        // OpenConnect retries a lost tunnel for up to --reconnect-timeout, but a retry
+        // can hang on the old path; a fresh OpenConnect starts over with new routes.
+        public static int RecoveringLimitSeconds = 120;
+        // OpenConnect keeps running after its Wintun adapter fails for good; it then
+        // prints this (English prefix, localized Windows error) on each loop wakeup.
+        public static int WintunErrorLimit = 3;
+        const string WintunReceiveError = "Could not retrieve packet from Wintun adapter";
         // Seconds before the next session. A session that stayed up (such as the
         // server's routine disconnect every few hours) restarts at once.
         public static int RestartDelay(int failures) {
@@ -157,59 +229,85 @@ namespace NtutVpn {
                         var login = new Stopwatch();
                         var cleanup = new Stopwatch();
                         bool setupFailed = false;
-                        bool sawConfiguring = false;
-                        string lastState = "";
-                        string phase = "";
+                        // OpenConnect is running but its tunnel is not: the Wintun adapter
+                        // failed, or a reconnect did not finish in time. Restart it.
+                        bool forcedRestart = false;
+                        int wintunErrors = 0;
+                        // hook.js and route-worker.js both report "configuring" and
+                        // "disconnecting", so each phase is shown once, timed from the first.
+                        bool sawConfiguring = false, sawDisconnecting = false, sawDisconnected = false;
+                        // Routes/DNS in place (route-worker.js) and OpenConnect reconnecting
+                        // (hook.js) are tracked apart: the stability timer runs only while
+                        // routes are ready and the tunnel is not recovering, and only the
+                        // hook's events start or stop the reconnect limit.
+                        bool routeReady = false, tunnelRecovering = false;
+                        var recovering = new Stopwatch();
+                        int routeEvents = 0, hookEvents = 0;
                         string adapterGuid = null;
                         string interfaceName = InterfaceName(token);
-                        // hook.js and route-worker.js both report "configuring" and
-                        // "disconnecting" (with different text), so a repeated phase is
-                        // shown once and its timer keeps the first start.
-                        Action<string> handleState = delegate(string state) {
-                            if (state == lastState) return;
-                            lastState = state;
-                            if (!state.StartsWith(token + ":", StringComparison.Ordinal)) return;
-                            string[] fields = state.Split(new char[] { ':' }, 4);
+                        Action tunnelUsable = delegate() {
+                            everConnected = true; anySessionConnected = true; connected.Restart();
+                            if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
+                        };
+                        Action<string[]> handleEvent = delegate(string[] fields) {
                             if (fields.Length < 2) return;
                             string kind = fields[1];
-                            bool repeat = kind == phase;
-                            phase = kind;
-                            if (kind == "connected" || kind == "reconnected") {
-                                everConnected = true; anySessionConnected = true; connected.Restart();
-                                if (kind == "reconnected") Say("[VPN] Tunnel re-established by OpenConnect (reconnect or rekey).");
-                                else if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; starting stability timer.", Seconds(setupWait));
-                                else Say("[VPN] Routing hook completed; starting stability timer.");
-                                if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
+                            if (kind == "configuring") {
+                                if (sawConfiguring) return;
+                                sawConfiguring = true;
+                                setupWait.Start();
+                                if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
+                                connected.Reset();
+                                Say("[VPN] Configuring routes/DNS...");
+                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
+                            } else if (kind == "connected") {
+                                routeReady = true;
+                                string next = tunnelRecovering ? "waiting for OpenConnect to reconnect." : "starting stability timer.";
+                                if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; {1}", Seconds(setupWait), next);
+                                else Say("[VPN] Routing hook completed; {0}", next);
                                 setupWait.Reset();
                                 if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
-                            } else if (kind == "configuring") {
-                                sawConfiguring = true;
-                                if (!setupWait.IsRunning) {
-                                    setupWait.Start();
-                                    if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
-                                }
-                                connected.Reset();
-                                if (!repeat) Say("[VPN] Configuring routes/DNS{0}", fields.Length == 4 && fields[3].Length != 0 ? ": " + fields[3] : "...");
-                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
-                            } else if (kind == "setup-error") {
-                                setupFailed = true; setupWait.Reset(); connected.Reset();
-                                Say("[ERROR] Network configuration failed: {0}", state.Substring(token.Length + 1));
+                                if (!tunnelRecovering) tunnelUsable();
+                            } else if (kind == "reconnected") {
+                                tunnelRecovering = false; recovering.Reset();
+                                Say("[VPN] Tunnel re-established by OpenConnect (reconnect or rekey).");
+                                if (routeReady) tunnelUsable();
                             } else if (kind == "recovering") {
                                 connected.Reset();
                                 if (!outage.IsRunning && everConnected) outage.Start();
-                                if (!repeat) Say("[VPN] Tunnel interrupted; OpenConnect is reconnecting (attempt-reconnect).");
+                                if (!tunnelRecovering) {
+                                    tunnelRecovering = true; recovering.Restart();
+                                    Say("[VPN] Tunnel interrupted; OpenConnect is reconnecting (attempt-reconnect).");
+                                }
+                            } else if (kind == "setup-error") {
+                                setupFailed = true; routeReady = false; setupWait.Reset(); connected.Reset();
+                                Say("[ERROR] Network configuration failed: {0}", EventDetail(fields));
                             } else if (kind == "disconnecting") {
+                                routeReady = false; tunnelRecovering = false; recovering.Reset();
                                 connected.Reset(); setupWait.Reset();
-                                if (!cleanup.IsRunning) cleanup.Start();
                                 if (!outage.IsRunning && everConnected) outage.Start();
-                                if (!repeat) Say("[VPN] Cleaning up this VPN's network configuration...");
+                                if (!sawDisconnecting) {
+                                    sawDisconnecting = true; cleanup.Start();
+                                    Say("[VPN] Cleaning up this VPN's network configuration...");
+                                }
                             } else if (kind == "disconnected") {
-                                connected.Reset();
+                                routeReady = false; connected.Reset();
+                                if (sawDisconnected) return;
+                                sawDisconnected = true;
                                 if (cleanup.IsRunning) { Say("[VPN] Network cleanup took {0}s.", Seconds(cleanup)); cleanup.Reset(); }
                                 else Say("[VPN] Network configuration removed.");
                             } else if (kind == "cancelled") {
+                                routeReady = false;
                                 Say("[VPN] Route/DNS setup skipped because this session is disconnecting.");
                             }
+                        };
+                        // Handles each complete event once, however many arrived since the last poll.
+                        Action pollEvents = delegate() {
+                            List<string[]> routeLog = ReadEvents(stateFile, token), hookLog = ReadEvents(stateFile + ".hook", token);
+                            var newRoute = routeLog.Count > routeEvents ? routeLog.GetRange(routeEvents, routeLog.Count - routeEvents) : new List<string[]>();
+                            var newHook = hookLog.Count > hookEvents ? hookLog.GetRange(hookEvents, hookLog.Count - hookEvents) : new List<string[]>();
+                            routeEvents = Math.Max(routeEvents, routeLog.Count); hookEvents = Math.Max(hookEvents, hookLog.Count);
+                            foreach (string[] fields in MergeEvents(newRoute, newHook)) handleEvent(fields);
                         };
                         try {
                             child.Start(); started = true; job.Assign(child); login.Start();
@@ -230,8 +328,18 @@ namespace NtutVpn {
                                 while (lines.TryDequeue(out line)) {
                                     Console.WriteLine(line); // No raw client output is written to disk.
                                     recent.Enqueue(line); if (recent.Count > 40) recent.Dequeue();
+                                    // A Wintun receive error other than "no more items" is permanent
+                                    // (send errors can be transient), so a few of them in one session
+                                    // mean the tunnel is gone while OpenConnect keeps running.
+                                    if (everConnected && !exited && !forcedRestart && line.IndexOf(WintunReceiveError, StringComparison.Ordinal) >= 0) {
+                                        if (!outage.IsRunning) outage.Start();
+                                        if (++wintunErrors >= WintunErrorLimit) {
+                                            forcedRestart = true;
+                                            Say("[WARNING] Wintun adapter stopped working; restarting OpenConnect...");
+                                        }
+                                    }
                                 }
-                                handleState(ReadShared(stateFile));
+                                pollEvents();
                                 if (connected.IsRunning && connected.Elapsed.TotalSeconds >= StableSeconds && !stable) {
                                     failures = 0; stable = true;
                                     Say("[VPN] Stable for {0} seconds; failure count reset.", StableSeconds);
@@ -244,15 +352,21 @@ namespace NtutVpn {
                                     string lastCommand = ReadShared(stateFile + ".command");
                                     if (lastCommand.Length != 0) Say("[ERROR] Last routing command: " + lastCommand);
                                 }
-                                if (setupFailed && !child.HasExited) { child.Kill(); child.WaitForExit(); exited = true; }
+                                // Not checked once OpenConnect has exited: its cleanup wait below decides then.
+                                if (!exited && !forcedRestart && tunnelRecovering && recovering.Elapsed.TotalSeconds >= RecoveringLimitSeconds) {
+                                    forcedRestart = true; recovering.Reset();
+                                    Say("[WARNING] OpenConnect did not re-establish the tunnel in {0} seconds; restarting OpenConnect...", RecoveringLimitSeconds);
+                                }
+                                // A killed OpenConnect takes its adapter, and the routes on it, with it.
+                                if ((setupFailed || forcedRestart) && !child.HasExited) { child.Kill(); child.WaitForExit(); exited = true; }
                                 if (exited) {
                                     bool wasStarted = ReadShared(stateFile + ".started").StartsWith(token, StringComparison.Ordinal);
                                     bool cleaned = ReadShared(stateFile + ".cleanup").StartsWith(token, StringComparison.Ordinal);
-                                    if (!wasStarted || cleaned || setupFailed) {
+                                    if (!wasStarted || cleaned || setupFailed || forcedRestart) {
                                         // route-worker.js reports "disconnected" before it writes
-                                        // .cleanup, so reading the state once more after seeing
+                                        // .cleanup, so reading both logs once more after seeing
                                         // .cleanup cannot miss that report.
-                                        handleState(ReadShared(stateFile));
+                                        pollEvents();
                                         break;
                                     }
                                     if (!exitWait.IsRunning) exitWait.Start();
@@ -281,14 +395,16 @@ namespace NtutVpn {
                             if (Volatile.Read(ref cancelled)) return 130;
                             if (everConnected && !outage.IsRunning) outage.Start();
                             Say("[VPN] OpenConnect exited: {0}; connected this session: {1}.", child.ExitCode, everConnected);
-                            if (!stable) {
+                            // A forced restart counts as a failure even after a stable session,
+                            // so a tunnel that keeps dying still ends at MaxFailures.
+                            if (!stable || forcedRestart) {
                                 // The first connection of a run stops on any error, so a wrong
                                 // password or setting is never replayed automatically.
                                 if (!anySessionConnected) {
                                     if (setupFailed) return 1;
-                                    if (child.ExitCode != 0) {
+                                    if (forcedRestart || child.ExitCode != 0) {
                                         Say("[STOP] Initial connection failed. Check the error before trying again.");
-                                        return child.ExitCode;
+                                        return forcedRestart ? 1 : child.ExitCode;
                                     }
                                 }
                                 // Once OpenConnect has run the connect hook, the password was

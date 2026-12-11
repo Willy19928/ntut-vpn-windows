@@ -11,8 +11,7 @@ function retry(action) {
         catch (e) { if (i >= 50) throw e; WScript.Sleep(100); }
     }
 }
-function writeText(path, value, unicode) { retry(function () { var f = fso.CreateTextFile(path, true, unicode); f.Write(value); f.Close(); }); }
-function remove(path) { retry(function () { if (fso.FileExists(path)) fso.DeleteFile(path, true); }); }
+function writeText(path, value) { retry(function () { var f = fso.CreateTextFile(path, true, false); f.Write(value); f.Close(); }); }
 // Marker files start with the session token; a leftover from an earlier session is ignored.
 function owned(path) {
     try {
@@ -21,7 +20,18 @@ function owned(path) {
         return value.indexOf(token) == 0;
     } catch (e) { return false; }
 }
-function report(value, detail) { writeText(state, token + ":" + value + ":" + new Date().getTime() + ":" + (detail || ""), true); }
+// This worker is the only writer of state.txt (hook.js writes state.hook), so no
+// event overwrites another. One ASCII line per event, framed by newlines so it never
+// joins a partial line left by an earlier session. The detail is percent-encoded to
+// stay on that line; a lone surrogate makes encodeURIComponent throw, so non-ASCII
+// text then falls back to "?".
+function report(value, detail) {
+    var text = String(detail || ""), encoded;
+    try { encoded = encodeURIComponent(text); }
+    catch (e) { encoded = encodeURIComponent(text.replace(/[^\x00-\x7f]/g, "?")); }
+    var line = token + ":" + value + ":" + new Date().getTime() + ":" + encoded;
+    retry(function () { var f = fso.OpenTextFile(state, 8, true, 0); f.Write("\n" + line + "\n"); f.Close(); });
+}
 var cscript = shell.ExpandEnvironmentStrings("%SystemRoot%\\System32\\cscript.exe");
 var command = '"' + cscript + '" //Nologo //E:JScript "' + route + '"';
 var acquired = false, start = new Date().getTime(), result = 1;
@@ -44,13 +54,12 @@ try {
         report(reason == "disconnect" ? "disconnecting" : "configuring");
         result = shell.Run(command, 0, true);
         if (reason == "disconnect") {
-            remove(state + ".ready");
             report("disconnected", String(result));
             releaseLock();
-            writeText(state + ".cleanup", token + ":" + result, false);
+            writeText(state + ".cleanup", token + ":" + result);
         } else if (result == 0 && !owned(state + ".cancel")) {
-            writeText(state + ".ready", token, false);
-            report(owned(state + ".recovering") ? "recovering" : "connected");
+            // Routes are in place; whether OpenConnect is reconnecting comes from hook.js.
+            report("connected");
         } else if (owned(state + ".cancel")) {
             report("cancelled");
         } else {
@@ -58,12 +67,14 @@ try {
             if (fso.FileExists(state + ".error")) {
                 var errorFile = fso.OpenTextFile(state + ".error", 1, false, -1);
                 errorDetail = errorFile.ReadAll().substring(0, 2400); errorFile.Close();
+                // Do not keep half of a surrogate pair cut by the length limit.
+                if (/[\ud800-\udbff]$/.test(errorDetail)) errorDetail = errorDetail.substring(0, errorDetail.length - 1);
             }
             env("reason") = "disconnect";
             var cleanupResult = shell.Run(command, 0, true);
             report("setup-error", "route exit=" + result + "; cleanup exit=" + cleanupResult + "\r\n" + errorDetail);
             releaseLock();
-            writeText(state + ".cleanup", token + ":" + cleanupResult, false);
+            writeText(state + ".cleanup", token + ":" + cleanupResult);
         }
     }
 } catch (error) {

@@ -1,8 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
-Regression tests for 1.2.7 and 1.2.8: reconnect policy, OpenConnect arguments, state
-reporting, the console input flush before the error pause, the redacted diagnostic log,
-and the cleanup of empty TCP/IP registry keys left by earlier adapters.
+Regression tests for 1.2.7 to 1.2.9: reconnect policy, OpenConnect arguments, state
+reporting, forced restarts (reconnect limit, failed Wintun adapter), the console input
+flush before the error pause, the redacted diagnostic log, and the cleanup of empty
+TCP/IP registry keys left by earlier adapters.
 OpenConnect is replaced by a small fake program; nothing connects, elevates, or
 changes network settings. Registry checks use a scratch tree under HKCU, never HKLM.
 Everything is created in a temporary folder or that scratch tree and removed.
@@ -19,6 +20,14 @@ function Check([string]$name, [bool]$ok) {
 $fakeOpenConnect = @'
 using System; using System.IO; using System.Threading;
 static class FakeOpenConnect {
+    static string state, token;
+    // Events are appended as route-worker.js (state.txt) and hook.js (state.txt.hook) do.
+    static void Report(string file, string kind) {
+        long now = (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000;
+        File.AppendAllText(file, "\n" + token + ":" + kind + ":" + now + ":\n");
+    }
+    static void Route(string kind) { Report(state, kind); }
+    static void Hook(string kind) { Report(state + ".hook", kind); }
     static int Main() {
         Console.In.ReadLine(); // The password line; discarded, never printed.
         string plan = Environment.GetEnvironmentVariable("FAKE_PLAN");
@@ -28,17 +37,17 @@ static class FakeOpenConnect {
         string[] steps = File.ReadAllLines(plan);
         if (n >= steps.Length) return 99;
         string[] f = steps[n].Split(new char[] { '|' }, 4);
-        string state = Environment.GetEnvironmentVariable("NTUT_STATE_FILE");
-        string token = Environment.GetEnvironmentVariable("NTUT_EVENT_TOKEN");
+        state = Environment.GetEnvironmentVariable("NTUT_STATE_FILE");
+        token = Environment.GetEnvironmentVariable("NTUT_EVENT_TOKEN");
         // connect|ms|exit: connects, stays up ms, exits.
         if (f[0] == "connect") {
-            File.WriteAllText(state, token + ":connected:0:");
+            Route("connected");
             Thread.Sleep(int.Parse(f[1]));
             return int.Parse(f[2]);
         }
         // connectfail|ms|exit|line~line: connects, then the server ends the session.
         if (f[0] == "connectfail") {
-            File.WriteAllText(state, token + ":connected:0:");
+            Route("connected");
             Thread.Sleep(int.Parse(f[1]));
             foreach (string line in f[3].Split('~')) Console.Error.WriteLine(line);
             return int.Parse(f[2]);
@@ -46,7 +55,7 @@ static class FakeOpenConnect {
         // startedfail|exit|line~line: dropped while routes are still being configured.
         if (f[0] == "startedfail") {
             File.WriteAllText(state + ".started", token);
-            File.WriteAllText(state, token + ":configuring:1");
+            Hook("configuring");
             Thread.Sleep(300);
             foreach (string line in f[2].Split('~')) Console.Error.WriteLine(line);
             File.WriteAllText(state + ".cleanup", token + ":0");
@@ -55,18 +64,30 @@ static class FakeOpenConnect {
         // phases|ms|exit: the reports of hook.js and route-worker.js through a whole session.
         if (f[0] == "phases") {
             File.WriteAllText(state + ".started", token);
-            File.WriteAllText(state, token + ":configuring:1");      // hook.js
+            Hook("configuring");
             Thread.Sleep(400);
-            File.WriteAllText(state, token + ":configuring:2:");     // route-worker.js
+            Route("configuring");
             Thread.Sleep(400);
-            File.WriteAllText(state, token + ":connected:3:");
+            Route("connected");
             Thread.Sleep(int.Parse(f[1]));
-            File.WriteAllText(state, token + ":disconnecting:4");    // hook.js
+            Hook("disconnecting");
             Thread.Sleep(400);
-            File.WriteAllText(state, token + ":disconnecting:5:");   // route-worker.js
+            Route("disconnecting");
             Thread.Sleep(1000);
-            File.WriteAllText(state, token + ":disconnected:6:0");
+            Route("disconnected");
             File.WriteAllText(state + ".cleanup", token + ":0");
+            return int.Parse(f[2]);
+        }
+        // script|op;op;...|exit: R:kind route-worker event, H:kind hook event,
+        // W:ms wait, L:text OpenConnect output line.
+        if (f[0] == "script") {
+            foreach (string op in f[1].Split(';')) {
+                string arg = op.Substring(2);
+                if (op[0] == 'R') Route(arg);
+                else if (op[0] == 'H') Hook(arg);
+                else if (op[0] == 'W') Thread.Sleep(int.Parse(arg));
+                else if (op[0] == 'L') Console.Error.WriteLine(arg);
+            }
             return int.Parse(f[2]);
         }
         Console.Error.WriteLine(f[2]);
@@ -80,6 +101,7 @@ try {
     Add-Type -TypeDefinition $fakeOpenConnect -OutputAssembly $fake -OutputType ConsoleApplication
     [NtutVpn.Supervisor]::StableSeconds = 1
     [NtutVpn.Supervisor]::RetryDelays = [int[]]@(0, 0, 0, 0)
+    [NtutVpn.Supervisor]::RecoveringLimitSeconds = 2
     $password = New-Object Security.SecureString
     foreach ($c in 'Test-Only-Secret-1'.ToCharArray()) { $password.AppendChar($c) }
     $logDir = Join-Path $work 'logs'
@@ -143,6 +165,67 @@ try {
         ($disconnectPath.IndexOf('report("disconnected"') -lt $disconnectPath.IndexOf('releaseLock();')) -and
         ($disconnectPath.IndexOf('releaseLock();') -lt $disconnectPath.IndexOf('.cleanup"')) -and
         ($worker -match 'function releaseLock\(\) \{\s+if \(!acquired\) return;\s+acquired = false;'))
+
+    # 1.2.9: route readiness (route-worker.js) and OpenConnect reconnects (hook.js) come
+    # from separate logs and are tracked apart; no event is lost between two polls.
+    function Invoke-Logged([string]$name, [string[]]$steps) {
+        $dir = Join-Path $work "$name-logs"
+        $null = New-Item -ItemType Directory -Path $dir
+        [NtutVpn.DiagnosticLog]::Open($dir, 'test.user')
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        try { $r = Invoke-Plan $name $steps } finally { [NtutVpn.DiagnosticLog]::Close() }
+        return @($r[0], $r[1], [IO.File]::ReadAllText((Join-Path $dir 'ntut-vpn.log')), $watch.Elapsed.TotalSeconds)
+    }
+    function Test-Order([string]$text, [string[]]$parts) {
+        $at = -1
+        foreach ($part in $parts) { $next = $text.IndexOf($part, $at + 1); if ($next -le $at) { return $false }; $at = $next }
+        return $true
+    }
+    function Count-Text([string]$text, [string]$part) { ([regex]::Matches($text, [regex]::Escape($part))).Count }
+    $stop = 'fail|1|Invalid username or password'
+    $capped = 'did not re-establish the tunnel'
+
+    $r = Invoke-Logged 'race-a1' @('script|R:configuring;W:200;H:recovering;W:200;H:reconnected;W:200;R:connected;W:2500|0', $stop)
+    Check 'routes ready after OpenConnect already reconnected: stable, not stuck recovering' ((Count-Text $r[2] 'Stable for') -eq 1 -and (Count-Text $r[2] $capped) -eq 0 -and $r[1] -eq 2)
+    $r = Invoke-Logged 'race-a2' @('script|R:configuring;W:200;H:recovering;W:300;R:connected;W:300;H:reconnected;W:2500|0', $stop)
+    Check 'routes ready during a reconnect: stability waits for the reconnect, then starts' (
+        (Test-Order $r[2] @('waiting for OpenConnect to reconnect', 'Tunnel re-established', 'Stable for')) -and (Count-Text $r[2] $capped) -eq 0)
+    $r = Invoke-Logged 'race-b' @('connect|2500|0', 'script|R:configuring;W:200;H:recovering;W:300;R:connected;W:15000|0', $stop)
+    Check 'routes ready do not end a reconnect: the limit still restarts OpenConnect' (
+        (Count-Text $r[2] $capped) -eq 1 -and (Count-Text $r[2] 'Stable for') -eq 1 -and $r[0] -eq 1 -and $r[1] -eq 3 -and $r[3] -lt 14)
+    $r = Invoke-Logged 'burst' @('script|R:configuring;W:300;R:connected;H:recovering;H:reconnected;W:2000|0', $stop)
+    Check 'events written back to back are all shown, in order, with the outage timed' (
+        Test-Order $r[2] @('Route/DNS setup took', 'Tunnel interrupted', 'Tunnel re-established', 'Tunnel was unavailable for', 'Stable for'))
+
+    # 1.2.9: a reconnect that does not finish within the limit restarts OpenConnect; these
+    # count as failures even after a stable session, so a dead network still stops.
+    $hang = 'script|R:configuring;H:recovering;W:15000|0'
+    $r = Invoke-Logged 'cap-stop' (@('script|R:connected;W:1500;H:recovering;W:15000|0') + @(1..4 | ForEach-Object { $hang }))
+    Check 'unfinished reconnects restart OpenConnect and stop after 5' (
+        $r[0] -eq 1 -and $r[1] -eq 5 -and (Count-Text $r[2] $capped) -eq 5 -and $r[2] -match '\[STOP\] 5 consecutive')
+    $r = Invoke-Logged 'cap-ok' @('script|R:connected;W:1500;H:recovering;W:800;H:reconnected;W:300;H:recovering;W:1500;H:reconnected;W:2500|0', $stop)
+    Check 'reconnects that finish within the limit are left alone, each timed on its own' ((Count-Text $r[2] $capped) -eq 0 -and $r[1] -eq 2)
+
+    # 1.2.9: a failed Wintun adapter leaves OpenConnect running without a tunnel.
+    $w = 'L:[2026-12-01 10:00:00] Could not retrieve packet from Wintun adapter: The handle is invalid.'
+    $dead = "script|R:connected;W:200;$w;$w;$w;W:15000|0"
+    $r = Invoke-Logged 'wintun' (@("script|R:connected;W:1500;$w;$w;$w;W:15000|0") + @(1..4 | ForEach-Object { $dead }))
+    Check 'a failed Wintun adapter restarts OpenConnect at once and stops after 5' (
+        $r[0] -eq 1 -and $r[1] -eq 5 -and (Count-Text $r[2] 'Wintun adapter stopped working') -eq 5 -and $r[3] -lt 30)
+    $send = 'L:Could not send packet to Wintun adapter: busy'
+    $r = Invoke-Logged 'wintun-ok' @("script|R:connected;W:1500;$w;$w;W:1500|0", "script|R:connected;W:1500;$send;$send;$send;W:1500|0",
+        "script|$w;$w;$w;W:300;R:connected;W:1500|0", $stop)
+    Check 'two receive errors, send errors, or errors before connecting do not restart' ((Count-Text $r[2] 'Wintun adapter stopped') -eq 0 -and $r[1] -eq 4)
+
+    # 1.2.9: the merge keeps each log's order and sorts the two by time, then by stage.
+    function New-Events([string[]]$items) {
+        $list = New-Object 'Collections.Generic.List[string[]]'
+        foreach ($item in $items) { $list.Add([string[]]$item.Split(':')) }
+        return ,$list
+    }
+    function Merge-Kinds($route, $hook) { (@([NtutVpn.Supervisor]::MergeEvents((New-Events $route), (New-Events $hook)) | ForEach-Object { $_[1] })) -join ',' }
+    Check 'equal times are ordered by session stage' ((Merge-Kinds @('t:configuring:1:', 't:connected:5:') @('t:recovering:5:', 't:reconnected:5:')) -eq 'configuring,connected,recovering,reconnected')
+    Check 'events are merged by time, each log keeping its own order' ((Merge-Kinds @('t:configuring:4:', 't:connected:3:') @('t:recovering:3:')) -eq 'recovering,configuring,connected')
 
     # 2. Restart delay and the failure classifier.
     [NtutVpn.Supervisor]::RetryDelays = [int[]]@(5, 10, 20, 30)
