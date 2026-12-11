@@ -182,7 +182,7 @@ __SUPERVISOR_CS__
         if ($stale) { Write-Host "已清除 $stale 個先前殘留的執行資料夾。" }
     } catch { }
     $runtimeNames.Add('state.txt')
-    foreach ($suffix in @('.started','.cancel','.ready','.cleanup','.recovering','.error','.command')) { $runtimeNames.Add('state.txt' + $suffix) }
+    foreach ($suffix in @('.hook','.started','.cancel','.ready','.cleanup','.recovering','.error','.command')) { $runtimeNames.Add('state.txt' + $suffix) }
     Write-Host '=== 北科大 VPN / vpn.ntut.edu.tw ==='
     if (!$VpnUser) { $VpnUser = (Read-Host '請輸入 VPN 帳號').Trim() }
     if ($VpnUser -notmatch '^[A-Za-z0-9_.@-]+$') { throw '帳號未填寫或含有不支援的字元。' }

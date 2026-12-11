@@ -14,17 +14,16 @@ function retry(action) {
 }
 function write(path, value) { return retry(function () { var f = fso.CreateTextFile(path, true, false); f.Write(value); f.Close(); }); }
 function remove(path) { return retry(function () { if (fso.FileExists(path)) fso.DeleteFile(path, true); }); }
-// Marker files only count for this session; a leftover from an earlier session is ignored.
-function owned(path) {
-    try {
-        if (!fso.FileExists(path)) return false;
-        var f = fso.OpenTextFile(path, 1, false, 0), value = f.AtEndOfStream ? "" : f.ReadAll(); f.Close();
-        return value.indexOf(token) == 0;
-    } catch (e) { return false; }
+// hook.js is the only writer of state.hook and route-worker.js the only writer of
+// state.txt, so no event overwrites another. One ASCII line per event, framed by
+// newlines so it never joins a partial line left by an earlier session.
+function report(value) {
+    var line = token + ":" + value + ":" + new Date().getTime() + ":";
+    retry(function () { var f = fso.OpenTextFile(state + ".hook", 8, true, 0); f.Write("\n" + line + "\n"); f.Close(); });
 }
-function report(value) { write(state, token + ":" + value + ":" + new Date().getTime()); }
 if (reason == "pre-init") {
-    var suffixes = ["", ".started", ".cancel", ".ready", ".cleanup", ".recovering", ".error", ".command"];
+    // .ready and .recovering are only removed as 1.2.8 leftovers.
+    var suffixes = ["", ".hook", ".started", ".cancel", ".ready", ".cleanup", ".recovering", ".error", ".command"];
     for (var i = 0; i < suffixes.length; i++) remove(state + suffixes[i]);
     var lock = state + ".lock";
     if (fso.FolderExists(lock)) {
@@ -34,12 +33,9 @@ if (reason == "pre-init") {
     }
     WScript.Quit(0);
 }
-if (reason == "attempt-reconnect") { write(state + ".recovering", token); report("recovering"); WScript.Quit(0); }
-if (reason == "reconnect") {
-    remove(state + ".recovering");
-    if (owned(state + ".ready")) report("reconnected");
-    WScript.Quit(0);
-}
+// The supervisor combines these with the route worker's events itself.
+if (reason == "attempt-reconnect") { report("recovering"); WScript.Quit(0); }
+if (reason == "reconnect") { report("reconnected"); WScript.Quit(0); }
 if (reason == "connect") { write(state + ".started", token); report("configuring"); }
 else if (reason == "disconnect") { write(state + ".cancel", token); report("disconnecting"); }
 else WScript.Quit(0);

@@ -1,5 +1,13 @@
 # 驗收紀錄
 
+## v1.2.9
+
+- hook 與路由程式各寫一份事件記錄，不再互相覆蓋；短時間內連續發生的事件不會漏掉，路由完成與 OpenConnect 重連分開判斷。
+- OpenConnect 自行重連 120 秒仍未完成時，結束 OpenConnect 重新登入，計為一次失敗。
+- 同一連線出現 3 次 `Could not retrieve packet from Wintun adapter`（Wintun 介面停止運作）時，立即重新啟動 OpenConnect，計為一次失敗。
+- 連線前先刪除先前留下、通往 VPN 伺服器的 /32（IPv6 為 /128）路由。
+- IPv4／IPv6 預設閘道改取 metric 最低的預設路由，不再取第一列；判斷不依賴本地化文字。
+
 ## v1.2.8
 
 - 連上之後因 cookie 失效被伺服器結束時，登出回報的 `Invalid user name` 不再被當成帳密錯誤而停止重連。
