@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-Regression tests for 1.2.7 to 1.2.9: reconnect policy, OpenConnect arguments, state
+Regression tests for 1.2.7 to 1.2.10: reconnect policy, OpenConnect arguments, state
 reporting, forced restarts (reconnect limit, failed Wintun adapter), the console input
 flush before the error pause, the redacted diagnostic log, and the cleanup of empty
 TCP/IP registry keys left by earlier adapters.
@@ -90,7 +90,8 @@ static class FakeOpenConnect {
             }
             return int.Parse(f[2]);
         }
-        Console.Error.WriteLine(f[2]);
+        // fail|exit|line~line: fails before connecting.
+        foreach (string line in f[2].Split('~')) Console.Error.WriteLine(line);
         return int.Parse(f[1]);
     }
 }
@@ -216,6 +217,22 @@ try {
     $r = Invoke-Logged 'wintun-ok' @("script|R:connected;W:1500;$w;$w;W:1500|0", "script|R:connected;W:1500;$send;$send;$send;W:1500|0",
         "script|$w;$w;$w;W:300;R:connected;W:1500|0", $stop)
     Check 'two receive errors, send errors, or errors before connecting do not restart' ((Count-Text $r[2] 'Wintun adapter stopped') -eq 0 -and $r[1] -eq 4)
+
+    # 1.2.10: when Windows cannot bring up the adapter, OpenConnect logs out and prints
+    # "Cookie was rejected by server"; the supervisor says what actually failed.
+    $adapterFail = "fail|2|[2026-12-01 10:00:00] 0: Creating adapter~[2026-12-01 10:00:15] Could not create Wintun adapter 'NTUT-School-VPN-000000000000': The device is not ready.~" +
+        '[2026-12-01 10:00:15] Set up tun device failed~[2026-12-01 10:00:15] POST https://vpn.ntut.edu.tw/ssl-vpn/logout.esp~[2026-12-01 10:00:15] Logout successful.~' +
+        '[2026-12-01 10:00:15] Cookie was rejected by server; exiting.'
+    $adapterText = 'Windows could not set up the VPN network adapter (Wintun). This is not a login problem'
+    $r = Invoke-Logged 'adapter-first' @($adapterFail, $stop)
+    Check 'a failed adapter on the first connection is named as such, not as a login error' (
+        $r[0] -eq 2 -and $r[1] -eq 1 -and (Count-Text $r[2] $adapterText) -eq 1 -and
+        (Test-Order $r[2] @('Cookie was rejected', $adapterText, 'restart Windows')) -and (Count-Text $r[2] 'Check the error before') -eq 0)
+    $r = Invoke-Logged 'adapter-later' @('connect|2500|0', $adapterFail, $stop)
+    Check 'a failed adapter after a connection is explained once and retried' (
+        $r[0] -eq 1 -and $r[1] -eq 3 -and (Count-Text $r[2] $adapterText) -eq 1 -and (Count-Text $r[2] 'restart Windows') -eq 0)
+    $r = Invoke-Logged 'adapter-none' @('fail|2|Cookie was rejected by server; exiting.')
+    Check 'other failures keep the general message' ((Count-Text $r[2] 'VPN network adapter') -eq 0 -and (Count-Text $r[2] 'Check the error before') -eq 1)
 
     # 1.2.9: the merge keeps each log's order and sorts the two by time, then by stage.
     function New-Events([string[]]$items) {

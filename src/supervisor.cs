@@ -131,6 +131,13 @@ namespace NtutVpn {
         // prints this (English prefix, localized Windows error) on each loop wakeup.
         public static int WintunErrorLimit = 3;
         const string WintunReceiveError = "Could not retrieve packet from Wintun adapter";
+        // When Windows cannot bring up a new Wintun adapter, OpenConnect 9.21 returns -1
+        // from its tun setup, which main.c reads as -EPERM: it logs out and prints
+        // "Cookie was rejected by server" although the server rejected nothing.
+        const string AdapterCreateError = "Could not create Wintun adapter";
+        public static bool IsAdapterCreateError(string line) {
+            return line != null && line.IndexOf(AdapterCreateError, StringComparison.Ordinal) >= 0;
+        }
         // Seconds before the next session. A session that stayed up (such as the
         // server's routine disconnect every few hours) restarts at once.
         public static int RestartDelay(int failures) {
@@ -233,6 +240,7 @@ namespace NtutVpn {
                         // failed, or a reconnect did not finish in time. Restart it.
                         bool forcedRestart = false;
                         int wintunErrors = 0;
+                        bool adapterFailed = false;
                         // hook.js and route-worker.js both report "configuring" and
                         // "disconnecting", so each phase is shown once, timed from the first.
                         bool sawConfiguring = false, sawDisconnecting = false, sawDisconnected = false;
@@ -328,6 +336,7 @@ namespace NtutVpn {
                                 while (lines.TryDequeue(out line)) {
                                     Console.WriteLine(line); // No raw client output is written to disk.
                                     recent.Enqueue(line); if (recent.Count > 40) recent.Dequeue();
+                                    if (IsAdapterCreateError(line)) adapterFailed = true;
                                     // A Wintun receive error other than "no more items" is permanent
                                     // (send errors can be transient), so a few of them in one session
                                     // mean the tunnel is gone while OpenConnect keeps running.
@@ -390,11 +399,20 @@ namespace NtutVpn {
                             while (lines.TryDequeue(out tail)) {
                                 if (!tail.StartsWith(token + ":", StringComparison.Ordinal)) Console.WriteLine(tail);
                                 recent.Enqueue(tail); if (recent.Count > 40) recent.Dequeue();
+                                if (IsAdapterCreateError(tail)) adapterFailed = true;
                             }
                             DiagnosticLog.WriteTail(recent, 30);
                             if (Volatile.Read(ref cancelled)) return 130;
                             if (everConnected && !outage.IsRunning) outage.Start();
                             Say("[VPN] OpenConnect exited: {0}; connected this session: {1}.", child.ExitCode, everConnected);
+                            if (adapterFailed) {
+                                bool cookieLine = false;
+                                foreach (string item in recent)
+                                    if (item != null && item.IndexOf("Cookie was rejected", StringComparison.Ordinal) >= 0) cookieLine = true;
+                                Say("[ERROR] Windows could not set up the VPN network adapter (Wintun)." + (cookieLine
+                                    ? " This is not a login problem: OpenConnect's \"Cookie was rejected by server\" above follows from the adapter failure."
+                                    : ""));
+                            }
                             // A forced restart counts as a failure even after a stable session,
                             // so a tunnel that keeps dying still ends at MaxFailures.
                             if (!stable || forcedRestart) {
@@ -403,7 +421,9 @@ namespace NtutVpn {
                                 if (!anySessionConnected) {
                                     if (setupFailed) return 1;
                                     if (forcedRestart || child.ExitCode != 0) {
-                                        Say("[STOP] Initial connection failed. Check the error before trying again.");
+                                        Say(adapterFailed
+                                            ? "[STOP] Initial connection failed. Try again in a moment; if the adapter keeps failing, restart Windows."
+                                            : "[STOP] Initial connection failed. Check the error before trying again.");
                                         return forcedRestart ? 1 : child.ExitCode;
                                     }
                                 }
