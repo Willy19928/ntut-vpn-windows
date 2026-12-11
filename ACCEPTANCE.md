@@ -1,5 +1,9 @@
 # 驗收紀錄
 
+## v1.2.10
+
+- Windows 無法建立 Wintun 網卡（`Could not create Wintun adapter`）時，明確說明是網卡建立失敗；OpenConnect 隨後顯示的 `Cookie was rejected by server` 是連帶結果，不是帳密或登入問題。首次連線因此失敗時，建議稍後再試或重新開機。
+
 ## v1.2.9
 
 - hook 與路由程式各寫一份事件記錄，不再互相覆蓋；短時間內連續發生的事件不會漏掉，路由完成與 OpenConnect 重連分開判斷。
