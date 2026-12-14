@@ -2,7 +2,7 @@
 <#
 Regression test for the 1.2.7 route-script trimming, the 1.2.8 disconnect
 command (store=active) and the 1.2.9 gateway choice and earlier gateway route
-removal. Runs the real
+removal, and the 1.2.11 IPv4 gateway for an IPv6 VPN gateway. Runs the real
 vpnc-script-win.js with ComSpec pointing at a fake command runner that only
 records each command (and prints a fake route table), so nothing touches the
 real network configuration. Checks the exact commands for the NTUT case and
@@ -148,6 +148,10 @@ try {
     $low = Invoke-RouteScript 'half-low' @{ reason = 'connect'; FAKE_TABLE4 = $t; VPNGATEWAY = '10.9.8.7' }
     Check 'a 0.0.0.0/1 route is used only for a gateway in 0-127.x' (((Get-GatewayRoute $r) -eq 'route add 203.0.113.5 mask 255.255.255.255 192.0.2.1') -and
         ((Get-GatewayRoute $low) -eq 'route add 10.9.8.7 mask 255.255.255.255 198.51.100.1'))
+    # 1.2.11: an IPv6 VPN gateway is in neither IPv4 half; excluded IPv4 routes use the full default route.
+    $v6 = Invoke-RouteScript 'half-v6' @{ reason = 'connect'; FAKE_TABLE4 = $t; VPNGATEWAY = '64:ff9b::1'
+        CISCO_SPLIT_EXC = '1'; CISCO_SPLIT_EXC_0_ADDR = '192.0.2.200'; CISCO_SPLIT_EXC_0_MASK = '255.255.255.255'; CISCO_SPLIT_EXC_0_MASKLEN = '32' }
+    Check 'with an IPv6 VPN gateway, excluded IPv4 routes use the full default route' (@($v6.Commands) -contains 'route add 192.0.2.200 mask 255.255.255.255 192.0.2.1')
     $onLink = -join [char[]](0x5728, 0x9023, 0x7D50, 0x4E0A)
     $t = New-Table 'zh4' @($rule, 'IPv4 ' + (-join [char[]](0x8DEF, 0x7531, 0x8868)), $rule,
         (-join [char[]](0x4F7F, 0x7528, 0x4E2D, 0x7684, 0x8DEF, 0x7531, 0xFF1A)),

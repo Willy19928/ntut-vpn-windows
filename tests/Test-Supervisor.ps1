@@ -1,9 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
-Regression tests for 1.2.7 to 1.2.10: reconnect policy, OpenConnect arguments, state
-reporting, forced restarts (reconnect limit, failed Wintun adapter), the console input
-flush before the error pause, the redacted diagnostic log, and the cleanup of empty
-TCP/IP registry keys left by earlier adapters.
+Regression tests for 1.2.7 to 1.2.11: reconnect policy, OpenConnect arguments, state
+reporting, forced restarts (reconnect limit, failed Wintun adapter), the adapter-failure
+limit, the console input flush before the error pause, the redacted diagnostic log, and
+the cleanup of the TCP/IP keys and NetworkList profiles left by earlier adapters.
 OpenConnect is replaced by a small fake program; nothing connects, elevates, or
 changes network settings. Registry checks use a scratch tree under HKCU, never HKLM.
 Everything is created in a temporary folder or that scratch tree and removed.
@@ -79,7 +79,7 @@ static class FakeOpenConnect {
             return int.Parse(f[2]);
         }
         // script|op;op;...|exit: R:kind route-worker event, H:kind hook event,
-        // W:ms wait, L:text OpenConnect output line.
+        // W:ms wait, L:text OpenConnect output line, S: write the .started marker.
         if (f[0] == "script") {
             foreach (string op in f[1].Split(';')) {
                 string arg = op.Substring(2);
@@ -87,6 +87,7 @@ static class FakeOpenConnect {
                 else if (op[0] == 'H') Hook(arg);
                 else if (op[0] == 'W') Thread.Sleep(int.Parse(arg));
                 else if (op[0] == 'L') Console.Error.WriteLine(arg);
+                else if (op[0] == 'S') File.WriteAllText(state + ".started", token);
             }
             return int.Parse(f[2]);
         }
@@ -100,6 +101,25 @@ try {
     Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')))
     $fake = Join-Path $work 'openconnect.exe'
     Add-Type -TypeDefinition $fakeOpenConnect -OutputAssembly $fake -OutputType ConsoleApplication
+    # Writes .cleanup for the session that writes .started, a given time later, as
+    # route-worker.js does after OpenConnect has already exited.
+    Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Threading;
+public static class CleanupLater {
+    public static void Start(string state, int ms) {
+        var thread = new Thread(() => {
+            for (int i = 0; i < 600; i++) {
+                try {
+                    string token = File.Exists(state + ".started") ? File.ReadAllText(state + ".started") : "";
+                    if (token.Length == 32) { Thread.Sleep(ms); File.WriteAllText(state + ".cleanup", token + ":0"); return; }
+                } catch (IOException) { }
+                Thread.Sleep(50);
+            }
+        });
+        thread.IsBackground = true; thread.Start();
+    }
+}
+'@
     [NtutVpn.Supervisor]::StableSeconds = 1
     [NtutVpn.Supervisor]::RetryDelays = [int[]]@(0, 0, 0, 0)
     [NtutVpn.Supervisor]::RecoveringLimitSeconds = 2
@@ -206,6 +226,15 @@ try {
         $r[0] -eq 1 -and $r[1] -eq 5 -and (Count-Text $r[2] $capped) -eq 5 -and $r[2] -match '\[STOP\] 5 consecutive')
     $r = Invoke-Logged 'cap-ok' @('script|R:connected;W:1500;H:recovering;W:800;H:reconnected;W:300;H:recovering;W:1500;H:reconnected;W:2500|0', $stop)
     Check 'reconnects that finish within the limit are left alone, each timed on its own' ((Count-Text $r[2] $capped) -eq 0 -and $r[1] -eq 2)
+    $again = @(1..6 | ForEach-Object { 'H:recovering;W:1000' }) -join ';'
+    $r = Invoke-Logged 'cap-repeat' @("script|R:connected;W:1500;$again;W:15000|0", $stop)
+    Check 'a repeated recovering report does not restart the reconnect limit' (
+        (Count-Text $r[2] $capped) -eq 1 -and (Count-Text $r[2] 'Tunnel interrupted') -eq 1 -and $r[1] -eq 2 -and $r[3] -lt 7)
+    # OpenConnect has exited and its cleanup arrives later: the wait, not the limit, decides.
+    [CleanupLater]::Start((Join-Path $work 'exit-wait-state.txt'), 4000)
+    $r = Invoke-Logged 'exit-wait' @('script|S:;R:connected;W:1500;H:recovering;W:200|0', $stop)
+    Check 'no reconnect-limit restart while waiting for cleanup after OpenConnect exited' (
+        (Count-Text $r[2] $capped) -eq 0 -and (Count-Text $r[2] 'did not finish in 60 seconds') -eq 0 -and $r[1] -eq 2 -and $r[3] -ge 4)
 
     # 1.2.9: a failed Wintun adapter leaves OpenConnect running without a tunnel.
     $w = 'L:[2026-12-01 10:00:00] Could not retrieve packet from Wintun adapter: The handle is invalid.'
@@ -217,6 +246,9 @@ try {
     $r = Invoke-Logged 'wintun-ok' @("script|R:connected;W:1500;$w;$w;W:1500|0", "script|R:connected;W:1500;$send;$send;$send;W:1500|0",
         "script|$w;$w;$w;W:300;R:connected;W:1500|0", $stop)
     Check 'two receive errors, send errors, or errors before connecting do not restart' ((Count-Text $r[2] 'Wintun adapter stopped') -eq 0 -and $r[1] -eq 4)
+    $localized = 'L:[2026-12-01 10:00:00] Could not retrieve packet from Wintun adapter: ' + (-join [char[]](0x63A7, 0x5236, 0x4EE3, 0x78BC, 0x7121, 0x6548, 0x3002))
+    $r = Invoke-Logged 'wintun-zh' @("script|R:connected;W:1500;$localized;$localized;$localized;W:15000|0", $stop)
+    Check 'a receive error with a localized Windows message also restarts' ((Count-Text $r[2] 'Wintun adapter stopped working') -eq 1 -and $r[1] -eq 2 -and $r[3] -lt 10)
 
     # 1.2.10: when Windows cannot bring up the adapter, OpenConnect logs out and prints
     # "Cookie was rejected by server"; the supervisor says what actually failed.
@@ -234,6 +266,30 @@ try {
     $r = Invoke-Logged 'adapter-none' @('fail|2|Cookie was rejected by server; exiting.')
     Check 'other failures keep the general message' ((Count-Text $r[2] 'VPN network adapter') -eq 0 -and (Count-Text $r[2] 'Check the error before') -eq 1)
 
+    # 1.2.11: after a connection, failed adapters have their own limit of 10, apart from
+    # the 5 other failures; the first connection still stops at once (adapter-first).
+    $r = Invoke-Logged 'adapter-retry' (@('connect|2500|0') + @(1..6 | ForEach-Object { $adapterFail }) + @('connect|2500|0', $stop))
+    Check 'more than 5 failed adapters in a row are retried, each counted and shown' (
+        $r[0] -eq 1 -and $r[1] -eq 9 -and (Count-Text $r[2] 'adapter failure 6/10)') -eq 1 -and
+        (Count-Text $r[2] 'consecutive failures: 0/5; adapter failures: 6/10.') -eq 1 -and (Count-Text $r[2] 'consecutive unstable') -eq 0)
+    Check 'a stable session resets the adapter count' ((Count-Text $r[2] 'consecutive failures: 0/5. Ctrl+C') -eq 3)
+    $r = Invoke-Logged 'adapter-stop' (@('connect|2500|0') + @(1..11 | ForEach-Object { $adapterFail }))
+    Check 'failed adapters stop after their own limit of 10' (
+        $r[0] -eq 1 -and $r[1] -eq 11 -and (Count-Text $r[2] '[STOP] Windows could not create the VPN network adapter 10 times in a row') -eq 1)
+    $net = 'fail|1|Failed to open HTTPS connection to vpn.ntut.edu.tw'
+    $r = Invoke-Logged 'adapter-mixed' @('connect|2500|0', $net, $net, $adapterFail, $adapterFail, $net, $net, $net)
+    Check 'failed adapters and other failures are counted apart' (
+        $r[0] -eq 1 -and $r[1] -eq 8 -and (Count-Text $r[2] '(adapter failure 2/10)') -eq 1 -and (Count-Text $r[2] '(failure 4/5)') -eq 1 -and
+        (Count-Text $r[2] 'consecutive failures: 2/5; adapter failures: 2/10.') -eq 1 -and (Count-Text $r[2] '[STOP] 5 consecutive unstable') -eq 1)
+
+    # Route/DNS setup errors stop that OpenConnect at once.
+    $setupError = 'script|R:configuring;W:200;R:setup-error;W:15000|0'
+    $r = Invoke-Logged 'setup-first' @($setupError, $stop)
+    Check 'a setup error on the first connection stops' ($r[0] -eq 1 -and $r[1] -eq 1 -and (Count-Text $r[2] 'Network configuration failed') -eq 1 -and $r[3] -lt 10)
+    $r = Invoke-Logged 'setup-later' @('connect|2500|0', $setupError, $stop)
+    Check 'a setup error after a connection restarts OpenConnect at once and is retried' (
+        $r[0] -eq 1 -and $r[1] -eq 3 -and (Count-Text $r[2] 'Network configuration failed') -eq 1 -and $r[3] -lt 12)
+
     # 1.2.9: the merge keeps each log's order and sorts the two by time, then by stage.
     function New-Events([string[]]$items) {
         $list = New-Object 'Collections.Generic.List[string[]]'
@@ -247,6 +303,7 @@ try {
     # 2. Restart delay and the failure classifier.
     [NtutVpn.Supervisor]::RetryDelays = [int[]]@(5, 10, 20, 30)
     Check 'a stable session reconnects without waiting' ([NtutVpn.Supervisor]::RestartDelay(0) -eq 0)
+    Check 'an event detail that is not valid percent-encoding is shown as is' ([NtutVpn.Supervisor]::EventDetail([string[]]@('t', 'setup-error', '1', 'bad%zz%')) -eq 'bad%zz%')
     Check 'failure back-off is 5, 10, 20, 30, 30 seconds' ((@(1..5 | ForEach-Object { [NtutVpn.Supervisor]::RestartDelay($_) }) -join ',') -eq '5,10,20,30,30')
     $fatal = @('Invalid username or password', 'Authentication failed: Invalid username or password', 'Login failed.',
         'Server certificate verify failed: signer not found', 'Got HTTP response: HTTP/1.1 401 Unauthorized',
@@ -392,10 +449,133 @@ try {
     [NtutVpn.AdapterLeftovers]::MarkEnded($mark)
     Check 'the session end is recorded' ([IO.File]::ReadAllText($list) -match ([regex]::Escape($mark) + ' [0-9]+ [1-9][0-9]*'))
     Check 'an adapter name that does not exist records nothing' (($null -eq [NtutVpn.AdapterLeftovers]::Record('NTUT-School-VPN-000000000000')) -and ([IO.File]::ReadAllText($list) -notmatch '\r\n.+'))
+
+    # 1.2.11: NetworkList profiles and signatures of this tool's earlier adapters, in the
+    # same scratch tree. Adapters and connected networks are stood in for.
+    foreach ($part in 'Profiles', 'Signatures') { $hkcu.CreateSubKey("$regBase\$part").Dispose() }
+    [NtutVpn.AdapterLeftovers]::NetworkProfilesPath = "$regBase\Profiles"
+    [NtutVpn.AdapterLeftovers]::UnmanagedSignaturesPath = "$regBase\Signatures"
+    [NtutVpn.AdapterLeftovers]::ExpectedOwner = $owner
+    $script:present = New-Object 'Collections.Generic.List[Collections.Generic.KeyValuePair[string,string]]'
+    $script:connectedIds = @()
+    $script:networkReads = 0
+    $script:networkFails = $false
+    [NtutVpn.AdapterLeftovers]::Adapters = [Func[Collections.Generic.IEnumerable[Collections.Generic.KeyValuePair[string,string]]]]{ ,$script:present }
+    [NtutVpn.AdapterLeftovers]::ConnectedProfiles = [Func[Collections.Generic.IEnumerable[string]]]{
+        $script:networkReads++
+        if ($script:networkFails) { throw 'Network List Manager unavailable (test)' }
+        ,[string[]]$script:connectedIds
+    }
+    function New-AdapterName { 'NTUT-School-VPN-' + [guid]::NewGuid().ToString('N').Substring(0, 12) }
+    function New-Id { [guid]::NewGuid().ToString('B').ToUpperInvariant() }
+    function New-Profile([string]$name, [int]$managed = 0, [string]$id = (New-Id), [switch]$Sub) {
+        $k = $hkcu.CreateSubKey("$regBase\Profiles\$id")
+        $k.SetValue('ProfileName', $name); $k.SetValue('Description', $name)
+        $k.SetValue('Managed', $managed, [Microsoft.Win32.RegistryValueKind]::DWord); $k.Dispose()
+        if ($Sub) { $hkcu.CreateSubKey("$regBase\Profiles\$id\child").Dispose() }
+        return $id
+    }
+    function New-Signature([string]$profileId, [string]$name, [switch]$Sub) {
+        $key = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N').Substring(0, 8)).ToUpperInvariant()
+        $k = $hkcu.CreateSubKey("$regBase\Signatures\$key")
+        if ($profileId) { $k.SetValue('ProfileGuid', $profileId) }
+        $k.SetValue('FirstNetwork', $name); $k.SetValue('Description', $name); $k.Dispose()
+        if ($Sub) { $hkcu.CreateSubKey("$regBase\Signatures\$key\child").Dispose() }
+        return $key
+    }
+    function Test-Key([string]$path) { $k = $hkcu.OpenSubKey("$regBase\$path"); if ($k) { $k.Dispose(); $true } else { $false } }
+    $n = @{}; $id = @{}
+    foreach ($name in 'full', 'gone', 'orphan', 'liveGuid', 'liveName', 'recent', 'managed', 'sub', 'sigsub', 'pointer', 'connected', 'old', 'other') { $n[$name] = New-AdapterName; $id[$name] = New-Id }
+
+    # Only entries without a name, or not yet due: the network list is not even read.
+    New-Interface $id.old
+    $oldProfile = New-Profile $n.old
+    [IO.File]::WriteAllLines($list, [string[]]@("$($id.old) $ended $ended", "$($id.recent) $now $now $($n.recent)"))
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    $left = [IO.File]::ReadAllText($list)
+    Check 'a 3-column entry from an earlier version gets the TCP/IP part only' (!(Test-Interface $id.old) -and (Test-Key "Profiles\$oldProfile") -and ($left -notmatch [regex]::Escape($id.old)))
+    Check 'the network list is not read when no named entry is due' ($script:networkReads -eq 0 -and ($left -match [regex]::Escape("$($id.recent) $now $now $($n.recent)")))
+
+    # full: everything left; gone: Windows removed the TCP/IP key itself, and the key and
+    # signature pointer use lowercase GUIDs; orphan: only a signature naming the adapter.
+    New-Interface $id.full
+    $p = @{}; $s = @{}
+    $p.full = New-Profile $n.full; $s.full = New-Signature $p.full $n.full
+    $p.gone = New-Profile $n.gone 0 $id.gone.ToLowerInvariant(); $s.gone = New-Signature $id.gone.ToLowerInvariant() 'Some other first network'
+    $s.orphan = New-Signature (New-Id) $n.orphan
+    foreach ($name in 'liveGuid', 'liveName', 'recent', 'connected') { $p[$name] = New-Profile $n[$name]; $s[$name] = New-Signature $p[$name] $n[$name] }
+    $script:present.Add((New-Object 'Collections.Generic.KeyValuePair[string,string]'($id.liveGuid, 'Ethernet 9')))
+    $script:present.Add((New-Object 'Collections.Generic.KeyValuePair[string,string]'((New-Id), $n.liveName)))
+    $script:connectedIds = @($p.connected.ToLowerInvariant())
+    $p.managed = New-Profile $n.managed 1; $s.managed = New-Signature $p.managed $n.managed
+    $p.sub = New-Profile $n.sub 0 (New-Id) -Sub
+    $p.sigsub = New-Profile $n.sigsub; $s.sigsub = New-Signature $p.sigsub $n.sigsub -Sub
+    $p.otherProfile = New-Profile $n.other
+    $s.pointer = New-Signature $p.otherProfile $n.pointer
+    $p.unlisted = New-Profile (New-AdapterName); $p.wifi = New-Profile 'Home Wi-Fi'
+    $lines = foreach ($name in 'full', 'gone', 'orphan', 'liveGuid', 'liveName', 'connected', 'managed', 'sub', 'sigsub', 'pointer') { "$($id[$name]) $ended $ended $($n[$name])" }
+    [IO.File]::WriteAllLines($list, [string[]]@($lines + "$($id.recent) $now $now $($n.recent)"))
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    $left = [IO.File]::ReadAllText($list)
+    function Test-Listed([string]$name) { $left -match [regex]::Escape($id[$name]) }
+    Check 'an ended adapter loses its TCP/IP key, signature and profile' (
+        !(Test-Interface $id.full) -and !(Test-Key "Profiles\$($p.full)") -and !(Test-Key "Signatures\$($s.full)") -and !(Test-Listed 'full') -and
+        ($messages -match [regex]::Escape("Removed 1 network profile(s) and 1 signature(s) of an earlier VPN adapter $($n.full)")))
+    Check 'with the TCP/IP key already gone, the profile and signature are still removed (GUID case ignored)' (
+        !(Test-Key "Profiles\$($p.gone)") -and !(Test-Key "Signatures\$($s.gone)") -and !(Test-Listed 'gone'))
+    Check 'a signature naming the adapter whose profile is gone is removed' (!(Test-Key "Signatures\$($s.orphan)") -and !(Test-Listed 'orphan'))
+    Check 'an adapter still present by GUID or by name keeps everything and stays listed' (
+        (Test-Key "Profiles\$($p.liveGuid)") -and (Test-Key "Signatures\$($s.liveGuid)") -and (Test-Key "Profiles\$($p.liveName)") -and
+        (Test-Key "Signatures\$($s.liveName)") -and (Test-Listed 'liveGuid') -and (Test-Listed 'liveName'))
+    Check 'within 15 seconds of the session end the network list is kept' ((Test-Key "Profiles\$($p.recent)") -and (Test-Key "Signatures\$($s.recent)") -and (Test-Listed 'recent'))
+    Check 'a profile Windows reports as connected is kept, with its signature, and stays listed' (
+        (Test-Key "Profiles\$($p.connected)") -and (Test-Key "Signatures\$($s.connected)") -and (Test-Listed 'connected'))
+    Check 'a managed profile, one with subkeys, and one whose signature has subkeys are kept' (
+        (Test-Key "Profiles\$($p.managed)") -and (Test-Key "Signatures\$($s.managed)") -and (Test-Key "Profiles\$($p.sub)") -and
+        (Test-Key "Profiles\$($p.sigsub)") -and (Test-Key "Signatures\$($s.sigsub)") -and !(Test-Listed 'managed') -and !(Test-Listed 'sub') -and !(Test-Listed 'sigsub'))
+    Check 'a signature naming the adapter but pointing to another existing profile is kept' ((Test-Key "Signatures\$($s.pointer)") -and (Test-Key "Profiles\$($p.otherProfile)"))
+    Check 'profiles of other networks and unlisted adapters are never touched' ((Test-Key "Profiles\$($p.unlisted)") -and (Test-Key "Profiles\$($p.wifi)"))
+    Check 'the network list is read once per sweep' ($script:networkReads -eq 1)
+
+    # The network list cannot be read: the TCP/IP part still runs; the entry waits.
+    $script:networkFails = $true
+    $failId = New-Id; $failName = New-AdapterName
+    New-Interface $failId
+    $failProfile = New-Profile $failName
+    [IO.File]::WriteAllLines($list, [string[]]@("$failId $ended $ended $failName"))
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    Check 'when Windows cannot list connected networks nothing in the network list is deleted and the entry waits' (
+        !(Test-Interface $failId) -and (Test-Key "Profiles\$failProfile") -and ([IO.File]::ReadAllText($list) -match [regex]::Escape($failId)) -and
+        ($messages -match 'Network list cleanup skipped this time'))
+    $script:networkFails = $false
+    $messages = @([NtutVpn.AdapterLeftovers]::Sweep())
+    Check 'the next sweep finishes it' (!(Test-Key "Profiles\$failProfile") -and ([IO.File]::ReadAllText($list) -notmatch [regex]::Escape($failId)))
+
+    # Recording: the adapter name is the optional 4th column.
+    $recId = New-Id; $recName = New-AdapterName
+    $script:present.Add((New-Object 'Collections.Generic.KeyValuePair[string,string]'($recId.ToLowerInvariant(), $recName)))
+    $script:present.Add((New-Object 'Collections.Generic.KeyValuePair[string,string]'((New-Id), 'Ethernet 7')))
+    [IO.File]::WriteAllText($list, '')
+    $recorded = [NtutVpn.AdapterLeftovers]::Record($recName)
+    $plain = [NtutVpn.AdapterLeftovers]::Record('Ethernet 7')
+    $text = [IO.File]::ReadAllText($list)
+    Check 'the GUID and adapter name are recorded; other names get 3 columns' (
+        ($recorded -eq $recId) -and ($text -match ('(?m)^' + [regex]::Escape($recId) + ' [0-9]+ 0 ' + $recName + '\r?$')) -and
+        ($text -match ('(?m)^' + [regex]::Escape($plain) + ' [0-9]+ 0\r?$')))
+    $held = New-Object IO.FileStream($list, 'Open', 'ReadWrite', 'None')
+    try { $blocked = [NtutVpn.AdapterLeftovers]::Record($recName) } finally { $held.Dispose() }
+    Check 'a list that cannot be written records nothing and returns no GUID, so a later event retries' ($null -eq $blocked)
+    $nlm = $null
+    try { $nlm = @([NtutVpn.AdapterLeftovers]::ConnectedProfileGuids()) } catch { $nlm = $_ }
+    Check "Windows' list of connected networks can be read (read-only)" (($nlm -isnot [Management.Automation.ErrorRecord]) -and
+        @($nlm | Where-Object { $_ -notmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$' }).Count -eq 0)
     [NtutVpn.AdapterLeftovers]::ListPath = $null
-    $deleteCall = [regex]::Match([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')), 'parent\.DeleteSubKey\(item\.Guid, false\)')
+    $code = [IO.File]::ReadAllText((Join-Path $src 'supervisor.cs'))
+    $deleteCall = [regex]::Match($code, 'parent\.DeleteSubKey\(item\.Guid, false\)')
     Check 'deletion is non-recursive and production expects Administrators as owner' ($deleteCall.Success -and
-        ([IO.File]::ReadAllText((Join-Path $src 'supervisor.cs')) -match 'ExpectedOwner = new SecurityIdentifier\(WellKnownSidType\.BuiltinAdministratorsSid, null\)'))
+        ($code -match 'ExpectedOwner = new SecurityIdentifier\(WellKnownSidType\.BuiltinAdministratorsSid, null\)'))
+    Check 'network list deletion is non-recursive too' (($code -match 'parent\.DeleteSubKey\(key, false\)') -and
+        ($code -match 'parent\.DeleteSubKey\(profile\.Key, false\)') -and ($code -notmatch 'DeleteSubKeyTree'))
     Check 'the tool records adapter GUIDs in %LOCALAPPDATA%\NTUT-VPN\adapters.txt' ($mainScript -match "AdapterLeftovers\]::ListPath = Join-Path \`$appDir 'adapters\.txt'")
 
     # 5. Error pause: an Enter typed earlier must not close the window. Runs the real

@@ -1,5 +1,10 @@
 # 驗收紀錄
 
+## v1.2.11
+
+- 換線後一併刪除 Windows 為已移除的 Wintun 介面留下的網路設定檔（`NetworkList\Profiles` 與 `Signatures\Unmanaged`），避免每次重連累積一筆。
+- 重連時 Wintun 網卡建立失敗改用獨立的 10 次上限，不再用掉一般的 5 次失敗額度；首次連線建卡失敗仍立即停止。
+
 ## v1.2.10
 
 - Windows 無法建立 Wintun 網卡（`Could not create Wintun adapter`）時，明確說明是網卡建立失敗；OpenConnect 隨後顯示的 `Cookie was rejected by server` 是連帶結果，不是帳密或登入問題。首次連線因此失敗時，建議稍後再試或重新開機。

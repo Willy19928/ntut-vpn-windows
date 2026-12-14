@@ -126,6 +126,21 @@ WScript.Quit(1);
     $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $loneState $failRoute
     $p.WaitForExit()
     Check 'a detail encodeURIComponent rejects falls back to "?" for non-ASCII' ((Get-Detail $loneState $new 'setup-error') -match "`r`nx\?y\?{4}$")
+
+    # 1.2.11: an empty .error file (cut off before its first write) is not an error.
+    $emptyRoute = Join-Path $work 'route-empty-error.js'
+    [IO.File]::WriteAllText($emptyRoute, @'
+var env = new ActiveXObject("WScript.Shell").Environment("Process");
+if (env("reason") != "connect") WScript.Quit(0);
+new ActiveXObject("Scripting.FileSystemObject").CreateTextFile(env("NTUT_STATE_FILE") + ".error", true, false).Close();
+WScript.Quit(1);
+'@)
+    $emptyState = Join-Path $work 'empty-state.txt'
+    $p = Start-Script (Join-Path $src 'route-worker.js') 'connect' $new $emptyState $emptyRoute
+    $p.WaitForExit()
+    Check 'an empty error file still gives a setup error, a cleanup run and the .cleanup marker' (
+        ((Get-Detail $emptyState $new 'setup-error') -eq "route exit=1; cleanup exit=0`r`n") -and
+        ((Get-Content -LiteralPath ($emptyState + '.cleanup') -Raw -ErrorAction SilentlyContinue) -eq "${new}:0"))
 } finally {
     Remove-Item Env:\FAKE_ERROR -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

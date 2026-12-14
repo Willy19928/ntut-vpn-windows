@@ -76,7 +76,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 ## 會修改什麼
 
 - 連線時依學校伺服器下發的設定，替 VPN 介面設定 IP、路由與 DNS；按 Ctrl+C 正常斷線時移除。連線前會先刪除先前留下、通往 VPN 伺服器的路由。
-- 每次啟動會建立名稱為 `NTUT-School-VPN-<隨機碼>` 的 Wintun 介面，斷線後釋放。介面移除後 Windows 留下的空登錄機碼（`Tcpip\Parameters\Interfaces`），本工具會依 `%LOCALAPPDATA%\NTUT-VPN\adapters.txt` 記下的 GUID 刪除。
+- 每次啟動會建立名稱為 `NTUT-School-VPN-<隨機碼>` 的 Wintun 介面，斷線後釋放。介面移除後 Windows 留下的空登錄機碼（`Tcpip\Parameters\Interfaces`）與網路設定檔（`NetworkList\Profiles`、`Signatures\Unmanaged`），本工具會依 `%LOCALAPPDATA%\NTUT-VPN\adapters.txt` 記下的 GUID 與介面名稱刪除。
 - 執行期間在 `%LOCALAPPDATA%\NTUT-VPN\runtime-<GUID>\` 放置解開的 OpenConnect 檔案與連線狀態檔，資料夾只有目前使用者、SYSTEM 與 Administrators 可存取；正常結束時刪除。不放在 `%TEMP%`，是因為 Windows 自動清理暫存檔可能刪掉連續執行多天的程式檔。強制關閉視窗或斷電可能留下這個資料夾，下次啟動時會自動清除超過 10 分鐘且沒有在使用的殘留資料夾（也包含舊版留在 `%TEMP%\NTUT-VPN-<GUID>` 的）。
 - 診斷紀錄寫在 `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log`，資料夾權限同上；超過 256 KB 時改名為 `ntut-vpn.log.1`，最多保留這兩份。內容見 [SECURITY.md](SECURITY.md)。加 `-NoLog` 則不建立也不寫入。
 

@@ -20,7 +20,7 @@ function owned(path) {
         return value.indexOf(token) == 0;
     } catch (e) { return false; }
 }
-// This worker is the only writer of state.txt (hook.js writes state.hook), so no
+// This worker is the only writer of state.txt (hook.js writes state.txt.hook), so no
 // event overwrites another. One ASCII line per event, framed by newlines so it never
 // joins a partial line left by an earlier session. The detail is percent-encoded to
 // stay on that line; a lone surrogate makes encodeURIComponent throw, so non-ASCII
@@ -66,7 +66,8 @@ try {
             var errorDetail = "";
             if (fso.FileExists(state + ".error")) {
                 var errorFile = fso.OpenTextFile(state + ".error", 1, false, -1);
-                errorDetail = errorFile.ReadAll().substring(0, 2400); errorFile.Close();
+                // An empty file (cut off before its first write) cannot be ReadAll'd.
+                errorDetail = errorFile.AtEndOfStream ? "" : errorFile.ReadAll().substring(0, 2400); errorFile.Close();
                 // Do not keep half of a surrogate pair cut by the length limit.
                 if (/[\ud800-\udbff]$/.test(errorDetail)) errorDetail = errorDetail.substring(0, errorDetail.length - 1);
             }

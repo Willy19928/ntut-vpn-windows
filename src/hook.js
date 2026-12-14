@@ -14,7 +14,7 @@ function retry(action) {
 }
 function write(path, value) { return retry(function () { var f = fso.CreateTextFile(path, true, false); f.Write(value); f.Close(); }); }
 function remove(path) { return retry(function () { if (fso.FileExists(path)) fso.DeleteFile(path, true); }); }
-// hook.js is the only writer of state.hook and route-worker.js the only writer of
+// hook.js is the only writer of state.txt.hook and route-worker.js the only writer of
 // state.txt, so no event overwrites another. One ASCII line per event, framed by
 // newlines so it never joins a partial line left by an earlier session.
 function report(value) {
