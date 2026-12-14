@@ -56,7 +56,8 @@ function ntutDefaultGateway4(table, vpngw) {
         if (row[2] == "0.0.0.0" && (!full || found.metric < full.metric)) full = found;
         if (row[2] == "128.0.0.0" && (!half || found.metric < half.metric)) half = found;
     }
-    if (half && parseInt(vpngw.split(".")[0], 10) < 128) return half.gateway;
+    // An IPv6 VPN gateway is not in either IPv4 half; the full default route serves it.
+    if (half && /^\d+\.\d+\.\d+\.\d+$/.test(vpngw) && parseInt(vpngw.split(".")[0], 10) < 128) return half.gateway;
     if (full) return full.gateway;
     if (!parsed && table.match(/0\.0\.0\.0 *(0|128)\.0\.0\.0 *([0-9\.]*)/)) return RegExp.$2;
     return "";

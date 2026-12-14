@@ -122,6 +122,10 @@ namespace NtutVpn {
 
         // Retry policy. Settable only so the regression test can run without waiting.
         public static int MaxFailures = 5;
+        // Windows sometimes fails to create a new Wintun adapter several times in a row
+        // and then succeeds. After the first connection such failures have their own,
+        // larger limit, so they do not use up MaxFailures; they are still bounded.
+        public static int MaxAdapterFailures = 10;
         public static int[] RetryDelays = { 5, 10, 20, 30 };
         public static int StableSeconds = 60;
         // OpenConnect retries a lost tunnel for up to --reconnect-timeout, but a retry
@@ -191,14 +195,14 @@ namespace NtutVpn {
             };
             Console.CancelKeyPress += handler;
             try {
-                int failures = 0;
+                int failures = 0, adapterFailures = 0;
                 // Whether any session in this run has connected. Only the very first
                 // connection stops on any error; later ones retry transient failures.
                 bool anySessionConnected = false;
                 var outage = new Stopwatch(); // Time without a usable tunnel, across sessions.
                 Say("[VPN] Tunnel mode: {0}.", useEsp ? "ESP/UDP (-UseEsp)" : "HTTPS/TLS only (--no-dtls)");
                 foreach (string message in AdapterLeftovers.Sweep()) Say(message);
-                while (failures < MaxFailures && !Volatile.Read(ref cancelled)) {
+                while (failures < MaxFailures && adapterFailures < MaxAdapterFailures && !Volatile.Read(ref cancelled)) {
                     // A fresh token prevents arbitrary server messages imitating hook events.
                     string token = Guid.NewGuid().ToString("N");
                     var lines = new ConcurrentQueue<string>();
@@ -220,7 +224,9 @@ namespace NtutVpn {
                     info.EnvironmentVariables["NTUT_EVENT_TOKEN"] = token;
                     info.EnvironmentVariables["NTUT_STATE_FILE"] = stateFile;
                     ClearSessionFiles(stateFile);
-                    Say("[VPN] Starting; consecutive failures: {0}/{1}. Ctrl+C disconnects.", failures, MaxFailures);
+                    Say("[VPN] Starting; consecutive failures: {0}/{1}{2}. Ctrl+C disconnects.", failures, MaxFailures,
+                        adapterFailures > 0 ? "; adapter failures: " + adapterFailures + "/" + MaxAdapterFailures : "");
+                    bool adapterRetry = false; // This session failed to create its adapter.
                     using (var job = new ChildJob()) using (var child = new Process()) {
                         child.StartInfo = info;
                         child.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if(e.Data != null) lines.Enqueue(DisplayOutput(e.Data)); };
@@ -350,18 +356,19 @@ namespace NtutVpn {
                                 }
                                 pollEvents();
                                 if (connected.IsRunning && connected.Elapsed.TotalSeconds >= StableSeconds && !stable) {
-                                    failures = 0; stable = true;
+                                    failures = 0; adapterFailures = 0; stable = true;
                                     Say("[VPN] Stable for {0} seconds; failure count reset.", StableSeconds);
                                     // The previous adapter is long gone by now, past the grace time.
                                     foreach (string message in AdapterLeftovers.Sweep()) Say(message);
                                 }
-                                if (setupWait.IsRunning && setupWait.Elapsed.TotalSeconds >= 120) {
+                                // Neither limit below is checked once OpenConnect has exited: its
+                                // cleanup wait decides then.
+                                if (!exited && setupWait.IsRunning && setupWait.Elapsed.TotalSeconds >= 120) {
                                     setupFailed = true; setupWait.Reset();
                                     Say("[ERROR] Route/DNS setup exceeded 120 seconds; inspect network configuration.");
                                     string lastCommand = ReadShared(stateFile + ".command");
                                     if (lastCommand.Length != 0) Say("[ERROR] Last routing command: " + lastCommand);
                                 }
-                                // Not checked once OpenConnect has exited: its cleanup wait below decides then.
                                 if (!exited && !forcedRestart && tunnelRecovering && recovering.Elapsed.TotalSeconds >= RecoveringLimitSeconds) {
                                     forcedRestart = true; recovering.Reset();
                                     Say("[WARNING] OpenConnect did not re-establish the tunnel in {0} seconds; restarting OpenConnect...", RecoveringLimitSeconds);
@@ -427,19 +434,23 @@ namespace NtutVpn {
                                         return forcedRestart ? 1 : child.ExitCode;
                                     }
                                 }
-                                // Once OpenConnect has run the connect hook, the password was
+                                // Once OpenConnect has run the connect hook, or tried to create
+                                // its adapter (which follows the login), the password was
                                 // accepted. Later rejections concern the session cookie (after
                                 // it expires, logout.esp answers "Invalid user name"), and a
                                 // fresh login is the right response. If the password itself
                                 // stopped working, the next login fails before connecting and
                                 // stops here then.
-                                bool authenticated = sawConfiguring || everConnected ||
+                                bool authenticated = sawConfiguring || everConnected || adapterFailed ||
                                     ReadShared(stateFile + ".started").StartsWith(token, StringComparison.Ordinal);
                                 if (!authenticated && IsFatalOutput(recent)) {
                                     Say("[STOP] Authentication or certificate error; not retrying with the saved password.");
                                     return child.ExitCode != 0 ? child.ExitCode : 1;
                                 }
-                                failures++;
+                                // Only a session that never connected because its adapter could
+                                // not be created uses the adapter limit; anything else is a failure.
+                                if (adapterFailed && !everConnected) { adapterFailures++; adapterRetry = true; }
+                                else failures++;
                             }
                         } finally {
                             if (started && !child.HasExited) {
@@ -450,14 +461,18 @@ namespace NtutVpn {
                         }
                     }
                     foreach (string message in AdapterLeftovers.Sweep()) Say(message);
-                    if (failures >= MaxFailures) break;
-                    int delay = RestartDelay(failures);
-                    if (failures == 0) Say("[VPN] Previous session was stable; reconnecting now.");
+                    if (failures >= MaxFailures || adapterFailures >= MaxAdapterFailures) break;
+                    // Back off by whichever count is higher, so adapter failures never retry at once.
+                    int delay = RestartDelay(Math.Max(failures, adapterFailures));
+                    if (adapterRetry) Say("[VPN] Restarting in {0} seconds (adapter failure {1}/{2}).", delay, adapterFailures, MaxAdapterFailures);
+                    else if (failures == 0) Say("[VPN] Previous session was stable; reconnecting now.");
                     else Say("[VPN] Restarting in {0} seconds (failure {1}/{2}).", delay, failures, MaxFailures);
                     for (int i = 0; i < delay * 10 && !Volatile.Read(ref cancelled); i++) Thread.Sleep(100);
                 }
                 if (Volatile.Read(ref cancelled)) return 130;
-                Say("[STOP] {0} consecutive unstable sessions. Automatic retries stopped.", MaxFailures);
+                if (adapterFailures >= MaxAdapterFailures)
+                    Say("[STOP] Windows could not create the VPN network adapter {0} times in a row. Automatic retries stopped; restart Windows and try again.", MaxAdapterFailures);
+                else Say("[STOP] {0} consecutive unstable sessions. Automatic retries stopped.", MaxFailures);
                 return 1;
             } finally { Console.CancelKeyPress -= handler; }
         }
@@ -547,26 +562,44 @@ namespace NtutVpn {
         }
     }
 
-    // OpenConnect 9.21 creates its Wintun adapter without a fixed GUID, so each session
-    // gets a new adapter, and when it is removed Windows leaves an empty key under
-    // Tcpip\Parameters\Interfaces (one per reconnect). The GUIDs of this tool's own
-    // adapters are recorded in a private list, and only those keys are deleted: never
-    // before a grace time after the session ended, only while empty, owned by
-    // Administrators, not used by any adapter, and with no IPv6 or NetBT key left for
-    // that GUID. Errors are reported and never interrupt the VPN.
+    // OpenConnect 9.21 creates its Wintun adapter without a fixed GUID and this tool
+    // names it NTUT-School-VPN-<random>, so each session gets a new adapter. After it
+    // is removed, Windows leaves an empty key under Tcpip\Parameters\Interfaces and a
+    // network profile with its signature in the NetworkList (one of each per
+    // reconnect). The GUIDs and names of this tool's own adapters are recorded in a
+    // private list, and only their leftovers are deleted, never before a grace time
+    // after the session ended and never while an adapter with that GUID or name exists.
+    // - The TCP/IP key only while empty, owned by Administrators, and with no IPv6 or
+    //   NetBT key left for that GUID.
+    // - A profile only if its name is exactly the recorded name, it is unmanaged, has no
+    //   subkeys, and Windows does not report it as connected; a signature only if it
+    //   points to such a profile, or names the adapter and points to no other profile.
+    // Both parts are tried on every sweep until each is finished. Errors are reported
+    // and never interrupt the VPN.
     public static class AdapterLeftovers {
         public static string ListPath; // null disables recording and cleanup.
-        // Settable only so the regression test can use a scratch registry tree.
-        public static RegistryKey Root = Registry.LocalMachine;
+        // Settable only so the regression test can use a scratch registry tree. The
+        // 64-bit view, so a 32-bit PowerShell never sees WOW6432Node under SOFTWARE.
+        public static RegistryKey Root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         public static string TcpipPath = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
         public static string Tcpip6Path = @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces";
         public static string NetBTPath = @"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces";
         public static string AdapterClassPath = @"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+        public static string NetworkProfilesPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles";
+        public static string UnmanagedSignaturesPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Signatures\Unmanaged";
         public static SecurityIdentifier ExpectedOwner = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        // Settable only so the regression test can stand in for Windows' list of
+        // connected networks. Returns profile GUIDs; throws when it cannot tell.
+        public static Func<IEnumerable<string>> ConnectedProfiles = ConnectedProfileGuids;
+        // ID and name of each network adapter present. Settable only so the regression
+        // test can stand in for them.
+        public static Func<IEnumerable<KeyValuePair<string, string>>> Adapters = PresentAdapters;
         public static int GraceSeconds = 15;
         public static int MaxAgeDays = 7;
-        static readonly Regex Entry = new Regex(@"^(\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}) ([0-9]{1,18}) ([0-9]{1,18})$");
-        sealed class Item { public string Guid; public long Recorded; public long Ended; }
+        static readonly Regex AdapterName = new Regex(@"^NTUT-School-VPN-[0-9a-f]{12}$");
+        static readonly Regex Entry = new Regex(@"^(\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}) ([0-9]{1,18}) ([0-9]{1,18})(?: (NTUT-School-VPN-[0-9a-f]{12}))?$");
+        // Name is null for entries written before 1.2.11; those get the TCP/IP part only.
+        sealed class Item { public string Guid; public long Recorded; public long Ended; public string Name; }
 
         // Canonical "{XXXXXXXX-...}" form, or null for anything else.
         public static string Normalize(string id) {
@@ -574,33 +607,40 @@ namespace NtutVpn {
             if (id == null || !Guid.TryParseExact(id.Trim(), "B", out value)) return null;
             return value.ToString("B").ToUpperInvariant();
         }
-        static HashSet<string> LiveAdapters() {
-            var live = new HashSet<string>();
+        static IEnumerable<KeyValuePair<string, string>> PresentAdapters() {
+            var adapters = new List<KeyValuePair<string, string>>();
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                adapters.Add(new KeyValuePair<string, string>(nic.Id, nic.Name));
+            return adapters;
+        }
+        static void LiveAdapters(HashSet<string> guids, HashSet<string> names) {
             try {
-                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces()) {
-                    string guid = Normalize(nic.Id);
-                    if (guid != null) live.Add(guid);
+                foreach (KeyValuePair<string, string> adapter in Adapters()) {
+                    string guid = Normalize(adapter.Key);
+                    if (guid != null) guids.Add(guid);
+                    if (adapter.Value != null) names.Add(adapter.Value);
                 }
             } catch (NetworkInformationException) { }
-            return live;
         }
-        // Records the GUID of this session's adapter; returns it, or null if not found.
+        // Records the GUID and name of this session's adapter; returns the GUID, or null
+        // if the adapter was not found or the list could not be written (a later call retries).
         public static string Record(string interfaceName) {
             if (ListPath == null) return null;
             string found = null;
             try {
-                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
-                    if (string.Equals(nic.Name, interfaceName, StringComparison.OrdinalIgnoreCase)) { found = Normalize(nic.Id); break; }
+                foreach (KeyValuePair<string, string> adapter in Adapters())
+                    if (string.Equals(adapter.Value, interfaceName, StringComparison.OrdinalIgnoreCase)) { found = Normalize(adapter.Key); break; }
             } catch (Exception) { return null; }
             if (found == null) return null;
             string guid = found;
+            string name = interfaceName != null && AdapterName.IsMatch(interfaceName) ? interfaceName : null;
             try {
-                Update(delegate(List<Item> items) {
-                    foreach (Item item in items) if (item.Guid == guid) return;
-                    items.Add(new Item { Guid = guid, Recorded = DateTime.UtcNow.Ticks });
+                bool saved = Update(delegate(List<Item> items) {
+                    foreach (Item item in items) if (item.Guid == guid) { if (item.Name == null) item.Name = name; return; }
+                    items.Add(new Item { Guid = guid, Recorded = DateTime.UtcNow.Ticks, Name = name });
                 });
-            } catch (Exception) { } // Housekeeping never stops the VPN.
-            return guid;
+                return saved ? guid : null;
+            } catch (Exception) { return null; } // Housekeeping never stops the VPN.
         }
         public static void MarkEnded(string guid) {
             if (ListPath == null || guid == null) return;
@@ -615,10 +655,22 @@ namespace NtutVpn {
             var messages = new List<string>();
             if (ListPath == null) return messages;
             try {
-                HashSet<string> live = LiveAdapters();
+                var liveGuids = new HashSet<string>();
+                var liveNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                LiveAdapters(liveGuids, liveNames);
                 long now = DateTime.UtcNow.Ticks;
+                // Read at most once per sweep, and only when an entry needs it.
+                NetworkList networkList = null;
+                Func<NetworkList> loadNetworkList = delegate() {
+                    if (networkList == null) {
+                        networkList = NetworkList.Load();
+                        if (networkList.Error != null)
+                            messages.Add("[WARNING] Network list cleanup skipped this time: " + networkList.Error);
+                    }
+                    return networkList;
+                };
                 Update(delegate(List<Item> items) {
-                    items.RemoveAll(delegate(Item item) { return Decide(item, live, now, messages); });
+                    items.RemoveAll(delegate(Item item) { return Decide(item, liveGuids, liveNames, now, loadNetworkList, messages); });
                 });
             } catch (Exception error) {
                 messages.Add("[WARNING] Adapter registry cleanup skipped: " + error.Message);
@@ -630,15 +682,25 @@ namespace NtutVpn {
             catch (SecurityException) { return true; }
             catch (UnauthorizedAccessException) { return true; }
         }
-        // Returns true when the entry is finished with (deleted, or not ours to delete).
-        static bool Decide(Item item, HashSet<string> live, long now, List<string> messages) {
+        // Returns true when the entry is finished with: both parts deleted, gone, or not
+        // ours to delete. A part that hit an error keeps the entry for the next sweep.
+        static bool Decide(Item item, HashSet<string> liveGuids, HashSet<string> liveNames, long now,
+            Func<NetworkList> networkList, List<string> messages) {
             if (now - item.Recorded > TimeSpan.FromDays(MaxAgeDays).Ticks) return true;
-            if (live.Contains(item.Guid) || KeyExists(AdapterClassPath + "\\" + item.Guid)) return false;
+            if (liveGuids.Contains(item.Guid) || (item.Name != null && liveNames.Contains(item.Name)) ||
+                KeyExists(AdapterClassPath + "\\" + item.Guid)) return false;
             if (item.Ended == 0) { item.Ended = now; return false; } // Ended without notice; wait the grace time.
-            // Windows writes the key around the time the adapter is removed; until the
+            // Windows writes these keys around the time the adapter is removed; until the
             // grace time has passed, a missing, non-empty or differently owned key may
             // still change, so nothing is decided yet.
             if (now - item.Ended < TimeSpan.FromSeconds(GraceSeconds).Ticks) return false;
+            // Independent: Windows often removes the TCP/IP key itself, and that must not
+            // skip the network list, nor the other way round.
+            bool tcpipDone = CleanTcpip(item, messages);
+            bool listDone = item.Name == null || CleanNetworkList(item, networkList(), messages);
+            return tcpipDone && listDone;
+        }
+        static bool CleanTcpip(Item item, List<string> messages) {
             string label = "TCP/IP registry key of an earlier VPN adapter " + item.Guid;
             try {
                 using (RegistryKey key = Root.OpenSubKey(TcpipPath + "\\" + item.Guid, false)) {
@@ -667,9 +729,159 @@ namespace NtutVpn {
                 return false;
             }
         }
+        // NetworkList keys are owned by SYSTEM or netprofm, with full control for
+        // Administrators, so no owner is checked: the exact name, Managed = 0, no
+        // subkeys and "not connected" decide. Signatures go first, so a failure in
+        // between never leaves a signature without its profile; the next sweep still
+        // finds the rest by profile name or by FirstNetwork.
+        static bool CleanNetworkList(Item item, NetworkList list, List<string> messages) {
+            if (list.Error != null) return false;
+            string label = "network profile of an earlier VPN adapter " + item.Name;
+            bool done = true;
+            var existing = new HashSet<string>();
+            foreach (NetworkProfile profile in list.Profiles) if (profile.Guid != null) existing.Add(profile.Guid);
+            var remove = new HashSet<string>(); // Normalized GUIDs of the profiles to delete.
+            foreach (NetworkProfile profile in list.Profiles) {
+                if (!string.Equals(profile.Name, item.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (profile.Guid == null) messages.Add("[VPN] Kept a " + label + ": unexpected key name " + profile.Key + ".");
+                else if (!profile.Unmanaged) messages.Add("[VPN] Kept the " + label + ": it is a managed network.");
+                else if (profile.SubKeys != 0) messages.Add("[VPN] Kept the " + label + ": it has subkeys.");
+                else if (list.Connected.Contains(profile.Guid)) {
+                    messages.Add("[VPN] Kept the " + label + " for now: Windows reports it as connected.");
+                    done = false;
+                } else remove.Add(profile.Guid);
+            }
+            // A signature of a profile to delete that cannot go keeps its profile too.
+            foreach (NetworkSignature signature in list.Signatures) {
+                if (signature.ProfileGuid != null && remove.Contains(signature.ProfileGuid) && signature.SubKeys != 0) {
+                    remove.Remove(signature.ProfileGuid);
+                    messages.Add("[VPN] Kept the " + label + ": its network signature has subkeys.");
+                }
+            }
+            var signatures = new List<string>();
+            foreach (NetworkSignature signature in list.Signatures) {
+                if (signature.SubKeys != 0) continue;
+                bool ofProfile = signature.ProfileGuid != null && remove.Contains(signature.ProfileGuid);
+                // A signature whose profile is gone, recognised by the adapter name. One
+                // that points to any other existing profile, or whose pointer cannot be
+                // read, is left alone.
+                bool orphan = string.Equals(signature.FirstNetwork, item.Name, StringComparison.OrdinalIgnoreCase) &&
+                    (signature.ProfileGuidText == null || (signature.ProfileGuid != null && !existing.Contains(signature.ProfileGuid)));
+                if (signature.ProfileGuid != null && list.Connected.Contains(signature.ProfileGuid)) continue;
+                if (ofProfile || orphan) signatures.Add(signature.Key);
+            }
+            if (remove.Count == 0 && signatures.Count == 0) return done;
+            try {
+                if (signatures.Count != 0) {
+                    using (RegistryKey parent = Root.OpenSubKey(UnmanagedSignaturesPath, true)) {
+                        if (parent != null) foreach (string key in signatures) parent.DeleteSubKey(key, false); // Not recursive.
+                    }
+                }
+                if (remove.Count != 0) {
+                    using (RegistryKey parent = Root.OpenSubKey(NetworkProfilesPath, true)) {
+                        if (parent != null) {
+                            foreach (NetworkProfile profile in list.Profiles)
+                                if (profile.Guid != null && remove.Contains(profile.Guid)) parent.DeleteSubKey(profile.Key, false); // Not recursive.
+                        }
+                    }
+                }
+                messages.Add("[VPN] Removed " + remove.Count + " network profile(s) and " + signatures.Count + " signature(s) of an earlier VPN adapter " + item.Name + ".");
+                return done;
+            } catch (Exception error) {
+                messages.Add("[WARNING] Could not remove the " + label + ": " + error.Message);
+                return false;
+            }
+        }
+        sealed class NetworkProfile { public string Key, Guid, Name; public bool Unmanaged; public int SubKeys; }
+        sealed class NetworkSignature { public string Key, ProfileGuidText, ProfileGuid, FirstNetwork; public int SubKeys; }
+        // One read of the profiles, unmanaged signatures and connected networks. Error is
+        // set when any of them could not be read; nothing is deleted then.
+        sealed class NetworkList {
+            public string Error;
+            public HashSet<string> Connected = new HashSet<string>();
+            public List<NetworkProfile> Profiles = new List<NetworkProfile>();
+            public List<NetworkSignature> Signatures = new List<NetworkSignature>();
+            public static NetworkList Load() {
+                var list = new NetworkList();
+                try {
+                    IEnumerable<string> connected = ConnectedProfiles();
+                    if (connected == null) throw new InvalidOperationException("Windows did not list the connected networks.");
+                    foreach (string id in connected) { string guid = Normalize(id); if (guid != null) list.Connected.Add(guid); }
+                    using (RegistryKey profiles = Root.OpenSubKey(NetworkProfilesPath, false)) {
+                        if (profiles != null) foreach (string key in profiles.GetSubKeyNames()) {
+                            using (RegistryKey profile = profiles.OpenSubKey(key, false)) {
+                                if (profile == null) continue;
+                                object managed = profile.GetValue("Managed");
+                                list.Profiles.Add(new NetworkProfile {
+                                    Key = key, Guid = Normalize(key), Name = profile.GetValue("ProfileName") as string,
+                                    Unmanaged = managed == null || (managed is int && (int)managed == 0),
+                                    SubKeys = profile.SubKeyCount });
+                            }
+                        }
+                    }
+                    using (RegistryKey signatures = Root.OpenSubKey(UnmanagedSignaturesPath, false)) {
+                        if (signatures != null) foreach (string key in signatures.GetSubKeyNames()) {
+                            using (RegistryKey signature = signatures.OpenSubKey(key, false)) {
+                                if (signature == null) continue;
+                                string pointer = signature.GetValue("ProfileGuid") as string;
+                                list.Signatures.Add(new NetworkSignature {
+                                    Key = key, ProfileGuidText = pointer, ProfileGuid = Normalize(pointer),
+                                    FirstNetwork = signature.GetValue("FirstNetwork") as string, SubKeys = signature.SubKeyCount });
+                            }
+                        }
+                    }
+                } catch (Exception error) {
+                    list.Error = error.Message;
+                }
+                return list;
+            }
+        }
+        // Profile GUIDs of the networks Windows reports as connected, from the Network
+        // List Manager. Typed COM interfaces: GetNetworkId returns a GUID, which late
+        // binding through IDispatch cannot return. Every COM object is released here.
+        public static IEnumerable<string> ConnectedProfileGuids() {
+            const int ConnectedNetworks = 1; // NLM_ENUM_NETWORK_CONNECTED
+            var ids = new List<string>();
+            object manager = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"), true));
+            INetworks networks = null;
+            try {
+                networks = ((INetworkListManager)manager).GetNetworks(ConnectedNetworks);
+                while (true) {
+                    INetwork network; uint fetched;
+                    int result = networks.Next(1, out network, out fetched);
+                    if (result < 0) Marshal.ThrowExceptionForHR(result);
+                    if (fetched == 0 || network == null) break;
+                    try { ids.Add(network.GetNetworkId().ToString("B").ToUpperInvariant()); }
+                    finally { Marshal.FinalReleaseComObject(network); }
+                }
+            } finally {
+                if (networks != null) Marshal.FinalReleaseComObject(networks);
+                Marshal.FinalReleaseComObject(manager);
+            }
+            return ids;
+        }
+        // Only the methods used, in their vtable order after IDispatch.
+        [ComImport, Guid("DCB00000-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        interface INetworkListManager {
+            [return: MarshalAs(UnmanagedType.Interface)] INetworks GetNetworks(int flags);
+        }
+        [ComImport, Guid("DCB00003-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        interface INetworks { // IEnumNetworks
+            [return: MarshalAs(UnmanagedType.IUnknown)] object NewEnum();
+            [PreserveSig] int Next(uint count, [MarshalAs(UnmanagedType.Interface)] out INetwork network, out uint fetched);
+        }
+        [ComImport, Guid("DCB00002-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+        interface INetwork {
+            [return: MarshalAs(UnmanagedType.BStr)] string GetName();
+            void SetName([MarshalAs(UnmanagedType.BStr)] string name);
+            [return: MarshalAs(UnmanagedType.BStr)] string GetDescription();
+            void SetDescription([MarshalAs(UnmanagedType.BStr)] string description);
+            Guid GetNetworkId();
+        }
         // Reads, changes and rewrites the list while holding it exclusively, so two
-        // users' instances or a test never interleave. Failures leave the list as is.
-        static void Update(Action<List<Item>> change) {
+        // users' instances or a test never interleave. Returns false, leaving the list
+        // as is, when it could not be read or written.
+        static bool Update(Action<List<Item>> change) {
             for (int attempt = 0; attempt < 20; attempt++) {
                 try {
                     using (var stream = new System.IO.FileStream(ListPath, System.IO.FileMode.OpenOrCreate,
@@ -678,21 +890,27 @@ namespace NtutVpn {
                         string text = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII).ReadToEnd();
                         foreach (string raw in text.Split('\n')) {
                             Match m = Entry.Match(raw.Trim());
-                            if (m.Success) items.Add(new Item { Guid = m.Groups[1].Value, Recorded = long.Parse(m.Groups[2].Value), Ended = long.Parse(m.Groups[3].Value) });
+                            if (m.Success) items.Add(new Item { Guid = m.Groups[1].Value, Recorded = long.Parse(m.Groups[2].Value),
+                                Ended = long.Parse(m.Groups[3].Value), Name = m.Groups[4].Success ? m.Groups[4].Value : null });
                         }
                         change(items);
                         var output = new System.Text.StringBuilder();
-                        foreach (Item item in items) output.Append(item.Guid).Append(' ').Append(item.Recorded).Append(' ').Append(item.Ended).Append("\r\n");
+                        foreach (Item item in items) {
+                            output.Append(item.Guid).Append(' ').Append(item.Recorded).Append(' ').Append(item.Ended);
+                            if (item.Name != null) output.Append(' ').Append(item.Name);
+                            output.Append("\r\n");
+                        }
                         byte[] bytes = System.Text.Encoding.ASCII.GetBytes(output.ToString());
                         stream.SetLength(0);
                         stream.Position = 0;
                         stream.Write(bytes, 0, bytes.Length);
                     }
-                    return;
+                    return true;
                 } catch (System.IO.IOException) { Thread.Sleep(100); }
-                catch (UnauthorizedAccessException) { return; }
-                catch (SecurityException) { return; }
+                catch (UnauthorizedAccessException) { return false; }
+                catch (SecurityException) { return false; }
             }
+            return false;
         }
     }
 
