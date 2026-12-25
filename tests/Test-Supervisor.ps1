@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
-Regression tests for 1.2.7 to 1.2.11: reconnect policy, OpenConnect arguments, state
+Regression tests for 1.2.7 to 1.2.12: reconnect policy, OpenConnect arguments, state
 reporting, forced restarts (reconnect limit, failed Wintun adapter), the adapter-failure
-limit, the console input flush before the error pause, the redacted diagnostic log, and
+and unreachable-server limits, the console input flush before the error pause, the redacted diagnostic log, and
 the cleanup of the TCP/IP keys and NetworkList profiles left by earlier adapters.
 OpenConnect is replaced by a small fake program; nothing connects, elevates, or
 changes network settings. Registry checks use a scratch tree under HKCU, never HKLM.
@@ -281,6 +281,43 @@ public static class CleanupLater {
     Check 'failed adapters and other failures are counted apart' (
         $r[0] -eq 1 -and $r[1] -eq 8 -and (Count-Text $r[2] '(adapter failure 2/10)') -eq 1 -and (Count-Text $r[2] '(failure 4/5)') -eq 1 -and
         (Count-Text $r[2] 'consecutive failures: 2/5; adapter failures: 2/10.') -eq 1 -and (Count-Text $r[2] '[STOP] 5 consecutive unstable') -eq 1)
+
+    # 1.2.12: after a connection, attempts that cannot reach the server are limited by time
+    # and leave the 5 failures alone. Output as printed by OpenConnect 9.21.
+    $prelogin = '[2026-12-26 06:27:47] POST https://vpn.ntut.edu.tw/ssl-vpn/prelogin.esp?tmp=tmp&clientVer=4100&clientos=Windows'
+    $login = '[2026-12-26 06:27:48] POST https://vpn.ntut.edu.tw/ssl-vpn/login.esp'
+    $noHost = '[2026-12-26 06:28:08] Failed to connect to host vpn.ntut.edu.tw'
+    $noOpen = '[2026-12-26 06:28:08] Failed to open HTTPS connection to vpn.ntut.edu.tw'
+    $end = 'Failed to complete authentication'
+    $timeout = @($prelogin, '[2026-12-26 06:28:08] Failed to connect to 192.0.2.1:443: timed out', $noHost, $noOpen, $end)
+    $dns = @($prelogin, "[2026-12-26 06:27:47] getaddrinfo failed for host 'vpn.ntut.edu.tw': unknown host", $noOpen, $end)
+    function Test-Unreachable([string[]]$output) {
+        $contact = New-Object NtutVpn.Supervisor+ServerContact
+        foreach ($line in $output) { $contact.Read($line) }
+        $contact.Unreachable
+    }
+    Check 'a connect timeout and a failed name lookup before login count as unreachable' ((Test-Unreachable $timeout) -and (Test-Unreachable $dns))
+    Check 'a failure after login was requested, a TLS failure, or no request at all do not' (
+        !(Test-Unreachable @($prelogin, $login, $noHost, $noOpen, $end)) -and
+        !(Test-Unreachable @($prelogin, 'SSL connection failure: Error in the pull function.', $noOpen, $end)) -and
+        !(Test-Unreachable @($noHost, $noOpen, $end)) -and !(Test-Unreachable @()))
+    $down = 'fail|1|' + ($timeout -join '~')
+    $noName = 'fail|1|' + ($dns -join '~')
+    $r = Invoke-Logged 'down-first' @($down, $stop)
+    Check 'a server that cannot be reached on the first connection still stops at once' ($r[0] -eq 1 -and $r[1] -eq 1)
+    $r = Invoke-Logged 'down-retry' (@('script|R:connected;W:1500;H:recovering;W:15000|0') + @(1..4 | ForEach-Object { $down; $noName }) + @('connect|2500|0', $stop))
+    Check 'an outage after a forced restart is retried beyond 5 attempts and keeps the failure count' (
+        $r[0] -eq 1 -and $r[1] -eq 11 -and (Count-Text $r[2] 'The server cannot be reached; restarting') -eq 8 -and
+        (Count-Text $r[2] 'consecutive failures: 1/5; server unreachable: 8 time(s).') -eq 1 -and (Count-Text $r[2] 'consecutive unstable') -eq 0 -and
+        (Test-Order $r[2] @('server unreachable: 8 time(s)', 'Tunnel was unavailable for', 'consecutive failures: 0/5. Ctrl+C')))
+    $r = Invoke-Logged 'down-login' (@('connect|2500|0') + @(1..6 | ForEach-Object { 'fail|1|' + (@($prelogin, $login, $noHost, $noOpen, $end) -join '~') }))
+    Check 'attempts that got as far as the login still stop after 5' ($r[0] -eq 1 -and $r[1] -eq 6 -and (Count-Text $r[2] '[STOP] 5 consecutive unstable') -eq 1)
+    [NtutVpn.Supervisor]::UnreachableLimitSeconds = 2
+    $r = Invoke-Logged 'down-stop' (@('connect|1500|0') + @(1..200 | ForEach-Object { $noName }))
+    [NtutVpn.Supervisor]::UnreachableLimitSeconds = 3600
+    Check 'an outage longer than the limit stops with its own message' (
+        $r[0] -eq 1 -and $r[1] -gt 3 -and $r[1] -lt 200 -and $r[3] -lt 15 -and (Count-Text $r[2] '[STOP] The VPN server could not be reached') -eq 1 -and
+        (Count-Text $r[2] 'consecutive unstable') -eq 0)
 
     # Route/DNS setup errors stop that OpenConnect at once.
     $setupError = 'script|R:configuring;W:200;R:setup-error;W:15000|0'
@@ -565,6 +602,40 @@ public static class CleanupLater {
     $held = New-Object IO.FileStream($list, 'Open', 'ReadWrite', 'None')
     try { $blocked = [NtutVpn.AdapterLeftovers]::Record($recName) } finally { $held.Dispose() }
     Check 'a list that cannot be written records nothing and returns no GUID, so a later event retries' ($null -eq $blocked)
+
+    # 1.2.12: a session records its adapter beside the main loop. SlowAdapters stands in for
+    # a slow Windows: only lookups from another thread wait and see the session's adapter,
+    # whose name comes from the token in .started.
+    Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.IO; using System.Threading;
+using Pair = System.Collections.Generic.KeyValuePair<string, string>;
+public static class SlowAdapters {
+    public static string State, Id; public static int Delay, Missing, Lookups;
+    public static Func<IEnumerable<Pair>> Source = delegate() {
+        if (!Thread.CurrentThread.IsThreadPoolThread) return new Pair[0];
+        Thread.Sleep(Delay);
+        if (Interlocked.Increment(ref Lookups) <= Missing) return new Pair[0];
+        return new Pair[] { new Pair(Id, "NTUT-School-VPN-" + File.ReadAllText(State + ".started").Substring(0, 12)) };
+    };
+}
+'@
+    [NtutVpn.DiagnosticLog]::MaxBytes = 256KB # The rotation test above made it small.
+    [NtutVpn.AdapterLeftovers]::Adapters = [SlowAdapters]::Source
+    [NtutVpn.Supervisor]::RetryDelays = [int[]]@(0, 0, 0, 0)
+    function Invoke-Recorded([string]$name, [int]$delay, [int]$missing, [string]$step) {
+        [IO.File]::WriteAllText($list, '')
+        [SlowAdapters]::State = Join-Path $work "$name-state.txt"; [SlowAdapters]::Id = New-Id
+        [SlowAdapters]::Delay = $delay; [SlowAdapters]::Missing = $missing; [SlowAdapters]::Lookups = 0
+        $script:r = Invoke-Logged $name @($step)
+        $script:entry = [IO.File]::ReadAllText($list) -match ('(?m)^' + [regex]::Escape([SlowAdapters]::Id) + ' [0-9]+ [1-9][0-9]* NTUT-School-VPN-[0-9a-f]{12}\r?$')
+    }
+    Invoke-Recorded 'record-slow' 3000 0 'script|S:;R:configuring;W:300;R:connected;W:300;R:setup-error;W:15000|0'
+    $setup = [regex]::Match($r[2], 'Route/DNS setup took ([0-9.]+)s')
+    Check 'a slow adapter lookup does not hold up the main loop' ($setup.Success -and [double]$setup.Groups[1].Value -lt 1.5)
+    Check 'a session that ends before its adapter is recorded still gets its end noted' $entry
+    Invoke-Recorded 'record-again' 0 1 'script|S:;R:configuring;W:500;R:connected;W:500;R:setup-error;W:15000|0'
+    Check 'an adapter not found at first is recorded at the next event, once' ($entry -and [SlowAdapters]::Lookups -eq 2)
+
     $nlm = $null
     try { $nlm = @([NtutVpn.AdapterLeftovers]::ConnectedProfileGuids()) } catch { $nlm = $_ }
     Check "Windows' list of connected networks can be read (read-only)" (($nlm -isnot [Management.Automation.ErrorRecord]) -and

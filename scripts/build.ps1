@@ -12,7 +12,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$Version = '1.2.11.0'
+$Version = '1.2.12.0'
 $Ps2ExeCommit = '05c62615b33864c177f5de8e56e06e4c7f34adbb'
 $Ps2ExeSha256 = '94613E703FA2EC67A01255E5917A056A9406FD31C557685B7AE76417F706A09A'
 
@@ -95,7 +95,15 @@ if (!$SkipExe) {
     if (!(Test-Path -LiteralPath $ps2exe)) {
         $url = "https://raw.githubusercontent.com/MScholtes/PS2EXE/$Ps2ExeCommit/Module/ps2exe.ps1"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $ps2exe
+        # The download can fail for a moment, such as with a 503.
+        for ($try = 1; ; $try++) {
+            try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $ps2exe; break }
+            catch {
+                if ($try -ge 6) { throw }
+                Write-Host "Download failed; trying again. $($_.Exception.Message)"
+                Start-Sleep -Seconds (10 * $try)
+            }
+        }
     }
     if ((Get-Sha256Hex ([IO.File]::ReadAllBytes($ps2exe))) -ne $Ps2ExeSha256) {
         Remove-Item -LiteralPath $ps2exe -Force

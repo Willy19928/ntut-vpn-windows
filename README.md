@@ -61,6 +61,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 - 上一輪連線穩定（例如學校每 4 小時的強制斷線）時立即重新登入，不再等待。
 - 連線失敗時依序等待 5、10、20、30 秒再試，等待期間可按 Ctrl+C 取消。連線維持 60 秒以上就把失敗次數歸零；連續失敗 5 次則停止。
+- 曾經連上之後，若是**連不到學校伺服器**（例如網路斷線），會持續重試最多 60 分鐘，不計入上面的 5 次。
 - **第一次連線就失敗**（例如密碼錯誤）時直接停止，不會反覆送出密碼。
 - OpenConnect 自行重連 120 秒仍未完成，或 Wintun 介面停止運作時，會結束 OpenConnect 重新登入，計為一次失敗。
 - 曾經連上之後，網路、DNS、TLS 或建立介面的暫時性錯誤會重試；但 OpenConnect 回報**帳密被拒或伺服器憑證驗證失敗**時立即停止，不會用存著的密碼一再嘗試。連上之後因 cookie 失效被結束時回報的 `Invalid user name` 不算帳密錯誤。
@@ -102,7 +103,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NTUT-VPN.ps1
 
 ### 連續重連 5 次失敗後停止
 
-通常是網路暫時無法連到學校。確認一般網路正常後重新執行。
+表示連得到學校，但連線一直無法維持。稍後重新執行，並查看視窗上方的錯誤。如果是超過 60 分鐘連不到伺服器而停止，請確認一般網路正常後重新執行。
 
 ### 非正常結束後無法上網
 
@@ -142,6 +143,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Sel
 2. 把執行檔案與本專案原始碼分別打包成 ZIP，以 Base64 嵌入 `src/NTUT-VPN.ps1`，並寫入套件的 SHA-256。同一份原始碼每次產生的 PS1 位元組相同。
 3. 下載固定 commit 的 [PS2EXE](https://github.com/MScholtes/PS2EXE) 並比對 SHA-256，編譯成 x64 主控台 EXE，並嵌入 `assets/NTUT-VPN.ico` 圖示。EXE 版的提升權限改為重新啟動自己。
 4. 加上 `-SelfTest` 時執行 EXE 的自我檢查。只要 PS1 時可加 `-SkipExe`，不需要網路。
+
+Release 頁的檔案由 GitHub Actions（`.github/workflows/release.yml`）以同一個腳本編譯。
 
 回歸測試不會連線，也不會變更網路設定：
 

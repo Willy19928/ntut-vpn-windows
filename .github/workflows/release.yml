@@ -1,0 +1,73 @@
+name: Release
+
+# Every push to main is tested and built. A version tag also publishes the files,
+# with that version's section of ACCEPTANCE.md as the release notes.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch: # to run it again on a tag
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read the release notes
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          awk -v heading="## $GITHUB_REF_NAME" '
+            { sub(/\r$/, "") }
+            /^## / { found = ($0 == heading); next }
+            found' ACCEPTANCE.md > "$RUNNER_TEMP/section.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/section.md" || { echo "::error::ACCEPTANCE.md has no section for $GITHUB_REF_NAME"; exit 1; }
+          { echo '## 變更'; cat "$RUNNER_TEMP/section.md"; echo; echo '請以 `SHA256SUMS` 核對下載的檔案。'; } > "$RUNNER_TEMP/notes.md"
+
+      - name: Check that the tag names the program's version
+        if: github.ref_type == 'tag'
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (!(Select-String -LiteralPath scripts\build.ps1 -SimpleMatch "`$Version = '$version.0'" -Quiet)) {
+            throw "scripts\build.ps1 does not build version $version."
+          }
+
+      - name: Test
+        run: |
+          foreach ($test in 'StateRace', 'RouteScript', 'Supervisor') {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\Test-$test.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "Test-$test.ps1 failed." }
+          }
+
+      - name: Build
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft || echo none)"
+          case "$draft" in
+            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "NTUT VPN for Windows ${GITHUB_REF_NAME#v}" --notes "" ;;
+            true) ;; # left by a run that stopped before publishing
+            *) echo "::error::$GITHUB_REF_NAME is already published"; exit 1 ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --draft=false --latest

@@ -10,6 +10,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace NtutVpn {
@@ -126,6 +127,11 @@ namespace NtutVpn {
         // and then succeeds. After the first connection such failures have their own,
         // larger limit, so they do not use up MaxFailures; they are still bounded.
         public static int MaxAdapterFailures = 10;
+        // How long to keep retrying while the server cannot be reached. After the first
+        // connection such attempts end before the password is sent, so they are limited
+        // by time instead of using up MaxFailures: a failed name lookup returns at once,
+        // and a count would be used up within minutes.
+        public static int UnreachableLimitSeconds = 3600;
         public static int[] RetryDelays = { 5, 10, 20, 30 };
         public static int StableSeconds = 60;
         // OpenConnect retries a lost tunnel for up to --reconnect-timeout, but a retry
@@ -141,6 +147,31 @@ namespace NtutVpn {
         const string AdapterCreateError = "Could not create Wintun adapter";
         public static bool IsAdapterCreateError(string line) {
             return line != null && line.IndexOf(AdapterCreateError, StringComparison.Ordinal) >= 0;
+        }
+        // Follows one OpenConnect run's output, to tell whether it failed to reach the
+        // server at all. prelogin.esp is its first request and carries no password; it is
+        // printed before connecting. Any other request means the server was reached.
+        public sealed class ServerContact {
+            static readonly Regex Request = new Regex(@"\b(?:GET|POST) https?://[^/\s]+(/[^?\s]*)?");
+            bool prelogin, other, failed;
+            public void Read(string line) {
+                if (line == null) return;
+                Match request = Request.Match(line);
+                if (request.Success) {
+                    if (request.Groups[1].Value.EndsWith("/prelogin.esp", StringComparison.Ordinal)) prelogin = true;
+                    else other = true;
+                } else if (line.IndexOf("Failed to connect to host ", StringComparison.Ordinal) >= 0 ||
+                    line.IndexOf("getaddrinfo failed for host ", StringComparison.Ordinal) >= 0) failed = true;
+            }
+            public bool Unreachable { get { return prelogin && failed && !other; } }
+        }
+        [DllImport("kernel32.dll")] static extern bool QueryUnbiasedInterruptTime(out ulong time);
+        // Seconds since Windows started, without time asleep: a computer that sleeps
+        // during an outage still gets its retries after waking up.
+        static double AwakeSeconds() {
+            ulong time;
+            QueryUnbiasedInterruptTime(out time);
+            return time / 1e7;
         }
         // Seconds before the next session. A session that stayed up (such as the
         // server's routine disconnect every few hours) restarts at once.
@@ -199,6 +230,9 @@ namespace NtutVpn {
                 // Whether any session in this run has connected. Only the very first
                 // connection stops on any error; later ones retry transient failures.
                 bool anySessionConnected = false;
+                int unreachable = 0; // Attempts in a row that could not reach the server.
+                double unreachableSince = 0;
+                bool unreachableStop = false;
                 var outage = new Stopwatch(); // Time without a usable tunnel, across sessions.
                 Say("[VPN] Tunnel mode: {0}.", useEsp ? "ESP/UDP (-UseEsp)" : "HTTPS/TLS only (--no-dtls)");
                 foreach (string message in AdapterLeftovers.Sweep()) Say(message);
@@ -224,9 +258,11 @@ namespace NtutVpn {
                     info.EnvironmentVariables["NTUT_EVENT_TOKEN"] = token;
                     info.EnvironmentVariables["NTUT_STATE_FILE"] = stateFile;
                     ClearSessionFiles(stateFile);
-                    Say("[VPN] Starting; consecutive failures: {0}/{1}{2}. Ctrl+C disconnects.", failures, MaxFailures,
-                        adapterFailures > 0 ? "; adapter failures: " + adapterFailures + "/" + MaxAdapterFailures : "");
+                    Say("[VPN] Starting; consecutive failures: {0}/{1}{2}{3}. Ctrl+C disconnects.", failures, MaxFailures,
+                        adapterFailures > 0 ? "; adapter failures: " + adapterFailures + "/" + MaxAdapterFailures : "",
+                        unreachable > 0 ? "; server unreachable: " + unreachable + " time(s)" : "");
                     bool adapterRetry = false; // This session failed to create its adapter.
+                    bool serverRetry = false;  // This session could not reach the server.
                     using (var job = new ChildJob()) using (var child = new Process()) {
                         child.StartInfo = info;
                         child.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if(e.Data != null) lines.Enqueue(DisplayOutput(e.Data)); };
@@ -247,6 +283,7 @@ namespace NtutVpn {
                         bool forcedRestart = false;
                         int wintunErrors = 0;
                         bool adapterFailed = false;
+                        var contact = new ServerContact();
                         // hook.js and route-worker.js both report "configuring" and
                         // "disconnecting", so each phase is shown once, timed from the first.
                         bool sawConfiguring = false, sawDisconnecting = false, sawDisconnected = false;
@@ -257,8 +294,14 @@ namespace NtutVpn {
                         bool routeReady = false, tunnelRecovering = false;
                         var recovering = new Stopwatch();
                         int routeEvents = 0, hookEvents = 0;
-                        string adapterGuid = null;
                         string interfaceName = InterfaceName(token);
+                        // Listing the adapters can take seconds, so it runs beside this loop.
+                        // A later event tries again if the adapter was not recorded before.
+                        Task<string> recording = null;
+                        Action recordAdapter = delegate() {
+                            if (recording == null) recording = Task.Run(() => AdapterLeftovers.Record(interfaceName));
+                            else recording = recording.ContinueWith(earlier => earlier.Result ?? AdapterLeftovers.Record(interfaceName), TaskScheduler.Default);
+                        };
                         Action tunnelUsable = delegate() {
                             everConnected = true; anySessionConnected = true; connected.Restart();
                             if (outage.IsRunning) { Say("[VPN] Tunnel was unavailable for {0}s.", Seconds(outage)); outage.Reset(); }
@@ -273,14 +316,14 @@ namespace NtutVpn {
                                 if (login.IsRunning) { Say("[VPN] OpenConnect login and adapter took {0}s.", Seconds(login)); login.Reset(); }
                                 connected.Reset();
                                 Say("[VPN] Configuring routes/DNS...");
-                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
+                                recordAdapter();
                             } else if (kind == "connected") {
                                 routeReady = true;
                                 string next = tunnelRecovering ? "waiting for OpenConnect to reconnect." : "starting stability timer.";
                                 if (setupWait.IsRunning) Say("[VPN] Route/DNS setup took {0}s; {1}", Seconds(setupWait), next);
                                 else Say("[VPN] Routing hook completed; {0}", next);
                                 setupWait.Reset();
-                                if (adapterGuid == null) adapterGuid = AdapterLeftovers.Record(interfaceName);
+                                recordAdapter();
                                 if (!tunnelRecovering) tunnelUsable();
                             } else if (kind == "reconnected") {
                                 tunnelRecovering = false; recovering.Reset();
@@ -342,6 +385,7 @@ namespace NtutVpn {
                                 while (lines.TryDequeue(out line)) {
                                     Console.WriteLine(line); // No raw client output is written to disk.
                                     recent.Enqueue(line); if (recent.Count > 40) recent.Dequeue();
+                                    contact.Read(line);
                                     if (IsAdapterCreateError(line)) adapterFailed = true;
                                     // A Wintun receive error other than "no more items" is permanent
                                     // (send errors can be transient), so a few of them in one session
@@ -406,6 +450,7 @@ namespace NtutVpn {
                             while (lines.TryDequeue(out tail)) {
                                 if (!tail.StartsWith(token + ":", StringComparison.Ordinal)) Console.WriteLine(tail);
                                 recent.Enqueue(tail); if (recent.Count > 40) recent.Dequeue();
+                                contact.Read(tail);
                                 if (IsAdapterCreateError(tail)) adapterFailed = true;
                             }
                             DiagnosticLog.WriteTail(recent, 30);
@@ -447,30 +492,43 @@ namespace NtutVpn {
                                     Say("[STOP] Authentication or certificate error; not retrying with the saved password.");
                                     return child.ExitCode != 0 ? child.ExitCode : 1;
                                 }
-                                // Only a session that never connected because its adapter could
-                                // not be created uses the adapter limit; anything else is a failure.
+                                // A session that never connected because its adapter could not be
+                                // created, or because the server could not be reached, has its own
+                                // limit; anything else is a failure.
                                 if (adapterFailed && !everConnected) { adapterFailures++; adapterRetry = true; }
-                                else failures++;
+                                else if (anySessionConnected && !authenticated && !setupFailed && !forcedRestart && contact.Unreachable) {
+                                    if (unreachable++ == 0) unreachableSince = AwakeSeconds();
+                                    serverRetry = true;
+                                } else failures++;
                             }
+                            if (!serverRetry) unreachable = 0;
                         } finally {
                             if (started && !child.HasExited) {
                                 Say("[WARNING] Unexpected supervisor exit. Stopping its child; network cleanup is unverified.");
                                 child.Kill(); child.WaitForExit();
                             }
-                            if (adapterGuid != null) AdapterLeftovers.MarkEnded(adapterGuid);
+                            // The end can only be noted once the adapter is recorded. If that is
+                            // still not done, a later sweep notes the end instead.
+                            if (recording != null && recording.Wait(30000)) AdapterLeftovers.MarkEnded(recording.Result);
                         }
                     }
                     foreach (string message in AdapterLeftovers.Sweep()) Say(message);
                     if (failures >= MaxFailures || adapterFailures >= MaxAdapterFailures) break;
-                    // Back off by whichever count is higher, so adapter failures never retry at once.
-                    int delay = RestartDelay(Math.Max(failures, adapterFailures));
-                    if (adapterRetry) Say("[VPN] Restarting in {0} seconds (adapter failure {1}/{2}).", delay, adapterFailures, MaxAdapterFailures);
+                    double unreachableSeconds = unreachable > 0 ? AwakeSeconds() - unreachableSince : 0;
+                    if (unreachable > 0 && unreachableSeconds >= UnreachableLimitSeconds) { unreachableStop = true; break; }
+                    // Back off by whichever count is highest, so none of these retries at once.
+                    int delay = RestartDelay(Math.Max(unreachable, Math.Max(failures, adapterFailures)));
+                    if (serverRetry) Say("[VPN] The server cannot be reached; restarting in {0} seconds (for {1} of up to {2} minutes).",
+                        delay, (int)(unreachableSeconds / 60), UnreachableLimitSeconds / 60);
+                    else if (adapterRetry) Say("[VPN] Restarting in {0} seconds (adapter failure {1}/{2}).", delay, adapterFailures, MaxAdapterFailures);
                     else if (failures == 0) Say("[VPN] Previous session was stable; reconnecting now.");
                     else Say("[VPN] Restarting in {0} seconds (failure {1}/{2}).", delay, failures, MaxFailures);
                     for (int i = 0; i < delay * 10 && !Volatile.Read(ref cancelled); i++) Thread.Sleep(100);
                 }
                 if (Volatile.Read(ref cancelled)) return 130;
-                if (adapterFailures >= MaxAdapterFailures)
+                if (unreachableStop)
+                    Say("[STOP] The VPN server could not be reached for {0} minutes. Automatic retries stopped; check the network and start again.", UnreachableLimitSeconds / 60);
+                else if (adapterFailures >= MaxAdapterFailures)
                     Say("[STOP] Windows could not create the VPN network adapter {0} times in a row. Automatic retries stopped; restart Windows and try again.", MaxAdapterFailures);
                 else Say("[STOP] {0} consecutive unstable sessions. Automatic retries stopped.", MaxFailures);
                 return 1;
@@ -881,7 +939,9 @@ namespace NtutVpn {
         // Reads, changes and rewrites the list while holding it exclusively, so two
         // users' instances or a test never interleave. Returns false, leaving the list
         // as is, when it could not be read or written.
-        static bool Update(Action<List<Item>> change) {
+        static bool Update(Action<List<Item>> change) { lock (listGate) return UpdateLocked(change); }
+        static readonly object listGate = new object(); // Record runs on another thread.
+        static bool UpdateLocked(Action<List<Item>> change) {
             for (int attempt = 0; attempt < 20; attempt++) {
                 try {
                     using (var stream = new System.IO.FileStream(ListPath, System.IO.FileMode.OpenOrCreate,

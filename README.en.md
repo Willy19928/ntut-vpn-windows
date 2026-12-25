@@ -63,6 +63,7 @@ The console messages are in Traditional Chinese.
 
 - After a stable session (such as the university's 4-hour disconnect) it logs in again immediately.
 - After a failure it waits 5, 10, 20 and then 30 seconds before retrying; Ctrl+C cancels the wait. A connection that stays up for 60 seconds resets the failure count; 5 failures in a row stop the tool.
+- Once connected, if the **university's server cannot be reached** (for example, your internet is down), it keeps retrying for up to 60 minutes; these attempts do not count toward the 5.
 - If the **first** connection fails (for example a wrong password), the tool stops instead of sending the password again and again.
 - If OpenConnect's own reconnect has not finished in 120 seconds, or its Wintun adapter stops working, the tool ends OpenConnect and logs in again; this counts as a failure.
 - Once connected, temporary network, DNS, TLS or adapter errors are retried, but if OpenConnect reports **rejected credentials or a failed server certificate check** the tool stops instead of retrying with the saved password. The `Invalid user name` reported when the server ends a connected session because its cookie expired does not count as a credential error.
@@ -104,7 +105,7 @@ If the window is already closed, open `%LOCALAPPDATA%\NTUT-VPN\logs\ntut-vpn.log
 
 ### It stops after 5 failed reconnects
 
-Usually the university could not be reached for a while. Check that your normal internet works and run it again.
+The university was reached, but the connection never stayed up. Run it again later and check the errors shown above in the window. If it stopped because the server could not be reached for 60 minutes, check that your normal internet works and run it again.
 
 ### No internet after an abnormal exit
 
@@ -144,6 +145,8 @@ This writes `dist\NTUT-VPN.ps1`, `dist\NTUT-VPN.exe` and `dist\SHA256SUMS`. The 
 2. Packs the runtime files and this project's source into two ZIPs, embeds them as Base64 into `src/NTUT-VPN.ps1`, and writes the payload's SHA-256. The same source always produces a byte-identical PS1.
 3. Downloads [PS2EXE](https://github.com/MScholtes/PS2EXE) at a pinned commit, checks its SHA-256, and compiles an x64 console EXE with the `assets/NTUT-VPN.ico` icon. The EXE elevates by restarting itself.
 4. With `-SelfTest`, runs the EXE's self test. Use `-SkipExe` to build only the PS1, which needs no network.
+
+The files on the release page are built with the same script by GitHub Actions (`.github/workflows/release.yml`).
 
 The regression tests do not connect or change network settings:
 
